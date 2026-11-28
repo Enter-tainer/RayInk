@@ -359,7 +359,8 @@ def cmd_generate(a):
     print("generating %d clusters (%.2f GiB of user data, radius %.3f .. %.3f mm) -> %s" % (
         clusters, clusters * 65536 / 2 ** 30, r_first, float(sp.radius_of_cluster(off + clusters)), a.out))
     if a.gpu:
-        st = runner.generate_gpu(job, dll=a.gpu_dll, batch=a.gpu_batch, warmup=a.gpu_warmup)
+        st = runner.generate_gpu(job, dll=a.gpu_dll, batch=a.gpu_batch, warmup=a.gpu_warmup,
+                                 bis_suffix=a.gpu_bis_suffix)
     else:
         st = runner.generate(job)
     print(json.dumps(st, indent=1))
@@ -601,6 +602,8 @@ def main(argv=None):
     g.add_argument("--gpu-dll", default=default_gpugen_lib, help="path to CUDA generator shared library")
     g.add_argument("--gpu-batch", type=int, default=0, help="clusters per GPU batch (0 = auto)")
     g.add_argument("--gpu-warmup", type=int, default=0, help="CPU warmup clusters for memo table (0 = auto)")
+    g.add_argument("--gpu-bis-suffix", action="store_true",
+                   help="enable precomputed suffix-memo acceleration for BIS blocks (~7x GPU solver)")
     g.set_defaults(fn=cmd_generate)
     c = sub.add_parser("card", help="ring test card: modes, drive models and index rings side by side")
     add_common(c)

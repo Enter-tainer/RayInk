@@ -114,6 +114,16 @@ def test_gpugen_pipeline(tmp="out/test_gpugen"):
     for ext in (".img", ".img.states"):
         os.unlink(tmp + ext)
 
+    g_suf = runner.generate_gpu(job, dll=dll, batch=12, warmup=4, bis_suffix=True, quiet=True)
+    assert g_suf["bridge_failures"] == 0 and g_suf["tail_mismatch"] == 0
+    assert g_suf["score"] > 0
+    v_suf = runner.verify(job, variants_every=3, quiet=True)
+    assert v_suf["chain_breaks"] == 0
+    assert max(v_suf["variant_diff_bits"]) == 0
+    assert v_suf["patterns"][0]["amp_coherent"] > 0.59
+    for ext in (".img", ".img.states"):
+        os.unlink(tmp + ext)
+
 if __name__ == "__main__":
     for k, f in list(globals().items()):
         if k.startswith("test_"):

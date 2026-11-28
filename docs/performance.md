@@ -12,7 +12,8 @@ Measured on a 16-thread AMD Zen 3 workstation (`--threads 16`) with an NVIDIA RT
 |---|---:|---:|---:|---:|
 | **Full-disc generation (CPU)** (`rayink generate`) | 381,856 (25.0 GB) | **53.5 min** (3210 s) | **119.2 clusters/s** | ~350 MB |
 | **2,048-cluster artwork generation (CPU, 16T)** | 2,048 | **19.7 s** | **104.0 clusters/s** | ~350 MB |
-| **2,048-cluster artwork generation (CUDA)** (`--gpu`) | 2,048 | **7.82 s** pipeline (+2.8 s warmup) | **262.0 clusters/s** (**~325 c/s** steady-state, **~3.1×**) | ~2.7 GB VRAM |
+| **2,048-cluster artwork generation (CUDA)** (`--gpu`) | 2,048 | **7.79 s** pipeline (+2.86 s warmup) | **263.0 clusters/s** (**~326 c/s** steady-state, **~3.1×**) | ~2.7 GB VRAM |
+| **2,048-cluster artwork generation (CUDA + BIS suffix)** (`--gpu --gpu-bis-suffix`) | 2,048 | **5.71 s** pipeline (+2.92 s warmup, +0.31 s suffix) | **358.5 clusters/s** (**~490 c/s** steady-state, **4.7×**) | ~2.8 GB VRAM |
 | **Full-disc verification (CPU)** (`rayink verify`) | 369,568 (22.56 GiB) | **18.1 min** (1084 s) | **341 clusters/s** | ~250 MB |
 | **Full-disc verification (CUDA)** (`rayink verify --gpu`) | 369,568 (22.56 GiB) | **4.2 min** (250.7 s) | **1474 clusters/s** (**4.3×**) | ~1.2 GB VRAM |
 
@@ -57,8 +58,9 @@ Default solver parameters (`keep = 24`, `tkeep = 12`, `beam_in = 5.0`, `g_m = 3`
 To accelerate image generation on an NVIDIA GPU (`rds_max <= 12`, `keep <= 24`), `core/src/bin/gpugen.rs` and `cuda/gpugen.cu` restructure `plan_range` and `Finisher` for GPU execution:
 
 - **Spaced Warmup & Read-Only VRAM Memo Table**: Warms up 256 spaced clusters on CPU (~134k entries, ~32 MB VRAM) and runs `memo_span_kernel` with 1 warp per cluster and shared-memory Top-24 merging (~2,320 clusters/s across the 93.7% memo-hit blocks; ~0.14% miss fallback).
-- **234-State Shared-Memory Pull-DP (`direct_bis_kernel`)**: Folds the 17PP parser state space down to 18 reachable classes × 13 parity-locked RDS values (`234` states/layer) with 9-group source-state max collapse, running exact in-block trellis (`beam_in = 0.0`) with parallel traceback and inline robustness repair (`0` differing bits across all 16 drive variants on 2,048 real-artwork clusters).
-- **Refactored 3-Stage `Finisher` (~850 clusters/s)**: Overlaps GPU batch solving with parallel CPU baseline ECC (`solve_user` + `ecc_cluster`), then runs a serial finisher with a cached 20-byte frame-0 bridge, GF(2) delta ECC (`apply_bridge_delta`, touching only 5 sectors), and an allocation-free codeword-step tail modulator.
+- **234-State Shared-Memory Pull-DP (`direct_bis_kernel`)**: Folds the 17PP parser state space down to 18 reachable classes × 13 parity-locked RDS values (`234` states/layer) with 9-group source-state max collapse, running exact in-block trellis (`beam_in = 0.0`) with parallel traceback and `b_clean - beam` filtered inline robustness repair (`0` differing bits across all 16 drive variants on 2,048 real-artwork clusters).
+- **Opt-In BIS Suffix Memo (`--bis-suffix` / `--gpu-bis-suffix`)**: Off by default. Precomputes an SoA suffix table (`SuffixKey` + `SuffixPayload`, `0.31 s` once for 4 period bins) after the BIS byte's last fixed bit (`L_split ∈ {9, 7, 6}`), trimming BIS Pull-DP from 23 layers to a 6–9 layer prefix (`direct_bis_kernel` drops from `2,448 ms` to `1,482 ms` per 1024 clusters; extrapolated 25 GB disc drops from `24.5 min` to `18.3 min`, `0/16` variant bit diffs, and `amp_coherent` within `≤ 0.10%` of default GPU), with automatic fallback to exact 23-layer DP whenever uncached or unrepaired.
+- **Refactored 3-Stage `Finisher` (~856 clusters/s)**: Overlaps GPU batch solving with parallel CPU baseline ECC (`solve_user` + `ecc_cluster`), then runs a serial finisher with a cached 20-byte frame-0 bridge, GF(2) delta ECC (`apply_bridge_delta`, touching only 5 sectors), and an allocation-free codeword-step tail modulator.
 
 ### CUDA Verifier (`rayink verify --gpu` / `vgpu`)
 

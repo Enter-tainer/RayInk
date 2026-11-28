@@ -40,7 +40,7 @@ RayInk synthesizes a standard Blu-ray user-data image (64 KiB per cluster, start
 - **DC-Locked & Drive-Robust**: Locks the drive's greedy DC control bits (`--gm 3`), achieving ~94.8% of the ideal binary grating bound (`2/π`) while remaining bit-identical across all 8 block-end greedy DC drive variants (and within `~10⁻⁶` across all 16 variants including peak/sum-of-squares).
 - **Speckle-Suppressed Phase Diversity**: Tangential phase diversity (`--radial free --block-jitter 1 --block-group 4`, verified on real BD-RE burns) produces fine isotropic grain under point-like light sources without requiring track-to-track phase alignment or knowing the drive's exact DC algorithm.
 - **Fast Rust Solver + Optional CUDA Acceleration**:
-  - Full 25 GB disc generation (381,856 clusters): **~53.5 min** on 16 CPU threads (~350 MB RAM), or **~3.1× faster** steady-state with optional CUDA generation (`--gpu`).
+  - Full 25 GB disc generation (381,856 clusters): **~53.5 min** on 16 CPU threads (~350 MB RAM), or **~3.1×–4.7× faster** steady-state with optional CUDA generation (`--gpu`, optionally adding `--gpu-bis-suffix`).
   - Independent full-disc burn verifier (reads only the final user-data image): **~18.1 min** on CPU, or **~4.2 min (4.3×)** with optional CUDA acceleration.
 - **Diagnostic & Tuning Helpers**: Built-in ring test cards (`rayink card`), twist fine-tuning (`rayink twist`) on top of DiscImageStudio geometry presets, and RAW color-calibration charts (`rayink calchart` + `tools/fit_profile.py`).
 

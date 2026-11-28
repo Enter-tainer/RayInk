@@ -6,7 +6,7 @@
 //!      using cached bridge + GF(2) delta ECC + allocation-free fast tail modulator.
 //!
 //! Usage:
-//!   gpugen <job.json> [--dll <path>] [--batch <N>] [--warmup <N>] [--json] [--verify-delta]
+//!   gpugen <job.json> [--dll <path>] [--batch <N>] [--warmup <N>] [--bis-suffix] [--json] [--verify-delta]
 
 use rayink_core::block::BState;
 use rayink_core::consts::*;
@@ -53,6 +53,7 @@ type UploadMemoFn = unsafe extern "C" fn(
     *const u64,    // t_bits
     *const u8,     // t_fail
 ) -> i32;
+type BuildSuffixTableFn = unsafe extern "C" fn(i32, *const i32, *const f32) -> i32;
 type DesignBatchFn = unsafe extern "C" fn(
     i32,           // n_clusters
     *const u8,     // bis_all
@@ -61,6 +62,7 @@ type DesignBatchFn = unsafe extern "C" fn(
     *const i32,    // dbin_all
     *const u16,    // phi_all
     u32,           // canon_packed
+    i32,           // use_bis_suffix
     *mut u8,       // ldc_out
     *mut u32,      // st429_out
     *mut u32,      // dc430_out
@@ -72,6 +74,7 @@ type DesignBatchFn = unsafe extern "C" fn(
 struct GpuGenApi {
     init: InitFn,
     upload_memo: UploadMemoFn,
+    build_suffix_table: Option<BuildSuffixTableFn>,
     design_batch: DesignBatchFn,
 }
 
@@ -82,14 +85,17 @@ fn load_dll(path: &str) -> GpuGenApi {
         name.push(0);
         let h = LoadLibraryA(name.as_ptr());
         assert!(!h.is_null(), "cannot load {}", path);
+        let get_opt = |sym: &[u8]| -> *mut c_void { GetProcAddress(h, sym.as_ptr()) };
         let get = |sym: &[u8]| -> *mut c_void {
-            let p = GetProcAddress(h, sym.as_ptr());
+            let p = get_opt(sym);
             assert!(!p.is_null(), "symbol {} not found in {}", String::from_utf8_lossy(sym), path);
             p
         };
+        let bs = get_opt(b"ri_gpugen_build_suffix_table\0");
         GpuGenApi {
             init: std::mem::transmute(get(b"ri_gpugen_init\0")),
             upload_memo: std::mem::transmute(get(b"ri_gpugen_upload_memo\0")),
+            build_suffix_table: if bs.is_null() { None } else { Some(std::mem::transmute(bs)) },
             design_batch: std::mem::transmute(get(b"ri_gpugen_design_batch\0")),
         }
     }
@@ -100,14 +106,17 @@ fn load_dll(path: &str) -> GpuGenApi {
         name.push(0);
         let h = dlopen(name.as_ptr(), RTLD_NOW);
         assert!(!h.is_null(), "cannot load {}", path);
+        let get_opt = |sym: &[u8]| -> *mut c_void { dlsym(h, sym.as_ptr()) };
         let get = |sym: &[u8]| -> *mut c_void {
-            let p = dlsym(h, sym.as_ptr());
+            let p = get_opt(sym);
             assert!(!p.is_null(), "symbol {} not found in {}", String::from_utf8_lossy(sym), path);
             p
         };
+        let bs = get_opt(b"ri_gpugen_build_suffix_table\0");
         GpuGenApi {
             init: std::mem::transmute(get(b"ri_gpugen_init\0")),
             upload_memo: std::mem::transmute(get(b"ri_gpugen_upload_memo\0")),
+            build_suffix_table: if bs.is_null() { None } else { Some(std::mem::transmute(bs)) },
             design_batch: std::mem::transmute(get(b"ri_gpugen_design_batch\0")),
         }
     }
@@ -472,7 +481,9 @@ fn modulate_tail_fast(rows_tail: &[u8], st: &mut ChanState, strat: &Strategy, li
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: gpugen <job.json> [--dll <path>] [--batch <N>] [--warmup <N>] [--json] [--verify-delta]");
+        eprintln!(
+            "usage: gpugen <job.json> [--dll <path>] [--batch <N>] [--warmup <N>] [--bis-suffix] [--json] [--verify-delta]"
+        );
         std::process::exit(2);
     }
     let text = std::fs::read_to_string(&args[1]).expect("read job file");
@@ -485,6 +496,7 @@ fn main() {
     let mut batch: u64 = 1024;
     let mut warmup: u64 = 256;
     let mut verify_delta = false;
+    let mut bis_suffix = false;
     let mut i = 2usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -499,6 +511,10 @@ fn main() {
             "--warmup" => {
                 warmup = args[i + 1].parse().unwrap();
                 i += 2;
+            }
+            "--bis-suffix" => {
+                bis_suffix = true;
+                i += 1;
             }
             "--json" => {
                 i += 1;
@@ -602,8 +618,47 @@ fn main() {
     let up_s = t_up.elapsed().as_secs_f64();
     eprintln!(
         "warmup {} clusters in {:.2} s -> {} memo entries ({} trans), uploaded in {:.3} s",
-        w_n, warm_s, n_entries, t_end.len(), up_s
+        w_n,
+        warm_s,
+        n_entries,
+        t_end.len(),
+        up_s
     );
+
+    if bis_suffix {
+        let t_suf = Instant::now();
+        let build_fn = api
+            .build_suffix_table
+            .expect("ri_gpugen_build_suffix_table not found in CUDA library; rebuild rayink_gpugen");
+        let mut s_dbins = Vec::new();
+        let mut s_dqs = Vec::new();
+        for pat in &job.palette {
+            let (dbin, dq) = plan::phase_bin(1.0 / pat.period_cb);
+            if !s_dbins.contains(&dbin) && s_dbins.len() < 16 {
+                s_dbins.push(dbin);
+                s_dqs.push(dq as f32);
+            }
+        }
+        for e in &entries {
+            if s_dbins.len() >= 16 {
+                break;
+            }
+            if !s_dbins.contains(&e.dbin) {
+                let (_, dq) = plan::phase_bin((e.dbin as f64 * 5e-4).exp());
+                s_dbins.push(e.dbin);
+                s_dqs.push(dq as f32);
+            }
+        }
+        unsafe {
+            let rc = build_fn(s_dbins.len() as i32, s_dbins.as_ptr(), s_dqs.as_ptr());
+            assert_eq!(rc, 0, "ri_gpugen_build_suffix_table failed");
+        }
+        eprintln!(
+            "precomputed BIS suffix table for {} period bin(s) in {:.3} s",
+            s_dbins.len(),
+            t_suf.elapsed().as_secs_f64()
+        );
+    }
 
     // ---- Step 3: 3-stage pipeline ----
     let t_run = Instant::now();
@@ -713,6 +768,7 @@ fn main() {
                         dbin_all.as_ptr(),
                         phi_all.as_ptr(),
                         canon_packed,
+                        i32::from(bis_suffix),
                         ldc_all.as_mut_ptr(),
                         st429_all.as_mut_ptr(),
                         dc430_all.as_mut_ptr(),
