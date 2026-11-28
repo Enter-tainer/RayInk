@@ -96,6 +96,21 @@ def test_cluster_pipeline(tmp="out/test_pipeline"):
 
 
 
+def test_cpu_bis_suffix_pipeline(tmp="out/test_cpu_suf"):
+    os.makedirs("out", exist_ok=True)
+    job = dict(geometry=runner.NOMINAL_GEOMETRY, clusters=12, palette=[dict(name="G", period_cb=12.081)],
+               phase=dict(zone_um=50.0), out=tmp + ".img", lock=dict(g_m=3))
+    g = runner.generate(job, bis_suffix=True, quiet=True)
+    assert g["bridge_failures"] == 0 and g["tail_mismatch"] == 0
+    assert g["score"] > 0
+    v = runner.verify(job, variants_every=3, quiet=True)
+    assert v["chain_breaks"] == 0
+    assert max(v["variant_diff_bits"]) == 0
+    assert v["patterns"][0]["amp_coherent"] > 0.59
+    for ext in (".img", ".img.states"):
+        os.unlink(tmp + ext)
+
+
 def test_gpugen_pipeline(tmp="out/test_gpugen"):
     """Optional CUDA generator check: skipped if out/rayink_gpugen.{dll,so} is not built."""
     dll = "out/rayink_gpugen.dll" if os.name == "nt" else "out/librayink_gpugen.so"

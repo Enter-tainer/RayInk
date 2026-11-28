@@ -10,8 +10,9 @@ Measured on a 16-thread AMD Zen 3 workstation (`--threads 16`) with an NVIDIA RT
 
 | Workload | Clusters / Size | Wall Time | Throughput | Memory (RSS) |
 |---|---:|---:|---:|---:|
-| **Full-disc generation (CPU)** (`rayink generate`) | 381,856 (25.0 GB) | **53.5 min** (3210 s) | **119.2 clusters/s** | ~350 MB |
-| **2,048-cluster artwork generation (CPU, 16T)** | 2,048 | **19.7 s** | **104.0 clusters/s** | ~350 MB |
+| **Full-disc generation (CPU baseline)** (`rayink generate`) | 381,856 (25.0 GB) | **53.5 min** (3210 s) | **119.2 clusters/s** | ~350 MB |
+| **2,048-cluster artwork generation (CPU, 16T lossless)** | 2,048 | **16.6 s** *(was 19.7 s)* | **123.2 clusters/s** *(was 104.0)* | ~350 MB |
+| **2,048-cluster artwork generation (CPU + BIS suffix)** (`--bis-suffix`) | 2,048 | **10.02 s** *(incl. cold warmup)* | **204.7 clusters/s** (**~280 c/s** steady-state, **~2.7×**) | ~450 MB |
 | **2,048-cluster artwork generation (CUDA)** (`--gpu`) | 2,048 | **7.79 s** pipeline (+2.86 s warmup) | **263.0 clusters/s** (**~326 c/s** steady-state, **~3.1×**) | ~2.7 GB VRAM |
 | **2,048-cluster artwork generation (CUDA + BIS suffix)** (`--gpu --gpu-bis-suffix`) | 2,048 | **5.71 s** pipeline (+2.92 s warmup, +0.31 s suffix) | **358.5 clusters/s** (**~490 c/s** steady-state, **4.7×**) | ~2.8 GB VRAM |
 | **Full-disc verification (CPU)** (`rayink verify`) | 369,568 (22.56 GiB) | **18.1 min** (1084 s) | **341 clusters/s** | ~250 MB |
@@ -26,10 +27,10 @@ Generation scales linearly with cluster count: rendering a smaller radial band (
 The Rust solver (`core/src/block.rs`, `core/src/plan.rs`, `core/src/gen.rs`) achieves ~2.6× speedup over the initial implementation while producing **bit-identical** output:
 
 1. **Precomputed 17PP Transition Tables**: All 128 parser state classes `(prev, level, a, need, fl)` and RDS bound checks are precomputed into bitmasks (`CLASSMASK`, `W_BASE`, `W_END`). Each Viterbi state transition reduces to a bitmask intersection and table lookup (~8–10 instructions).
-2. **Compact 8-byte DP Cells**: Score and backpointer are packed into a single 8-byte `Cell` to minimize cache-line traffic.
-3. **Sharded Memoization Cache**: Monochrome block transfers are memoized by `(period_bin, phase_bin, block_kind, start_state)` using multiplicative hashing and per-block read locks. On memo hits, transitions are merged directly into the next boundary layer without intermediate allocations.
-4. **Arena-Allocated Boundary Sets**: Per-cluster boundary layers reuse a single contiguous arena and a 1024-slot open-addressed deduplication table with generation stamps.
-5. **Batched Producer-Consumer Pipeline**: Worker threads design batches of 256 clusters in parallel (~95% 16-thread utilization) while a dedicated finisher thread runs the 4-block inter-cluster bridge, ECC, and modulation.
+2. **L1-Resident Compact `BlockSolver` & Generation-Stamped `EndDedup`**: Folds `rds_max <= 12` DP states into 26 reachable classes × 13 parity-locked RDS entries (`338` states/layer, ~21 KiB 8-slot ring fitting in L1d) with a 1,024-slot generation-stamped end-state dedup table (automatically falling back to the wide `2¹⁴` solver for `rds_max > 12` bridge blocks).
+3. **Thread-Local Read-Through `Arc<[Trans]>` Memo Cache**: Stores compact `Arc<[Trans]>` slices in 256 sharded `RwLock` maps and mirrors hits into each worker thread's private map so hot blocks run completely lock-free.
+4. **Exact Descending Early-Break & Parallel Finisher Prep**: Direct-solve endpoints sort descending and stop at `b_clean - beam` (skipping dead repairs), `sin_cos` angle-addition recurrence fills phase cosines without per-bit `cos()` calls, and worker threads run `solve_user` + `ecc_cluster` in parallel before passing to `Finisher::finish_prepared` (cached frame-0 bridge, `apply_bridge_delta`, and allocation-free `pp17::modulate_tail_fast`, cutting serial finishing from `13.65 s` to `3.40 s`).
+5. **Opt-In CPU BIS Suffix Memo (`rayink generate --bis-suffix` / `rayink-core gen --bis-suffix`)**: Off by default. Lazily builds & shares split-layer (`L_split ∈ {9, 7, 6}`) top-8 suffix tables (`BisSuffixTable`) across threads so non-zero BIS blocks solve only a 6–9 layer prefix (`solve` time drops `154.3 s -> 45.6 s` CPU-sum, yielding **~280 c/s** steady-state on 16 threads with `0/16` variant bit differences and `amp_coherent` within `≤ 0.10%` of lossless CPU), falling back to exact 23-layer DP for repairs or unsupported blocks.
 
 ### Profiling Breakdown (`RAYINK_PROF=1`)
 

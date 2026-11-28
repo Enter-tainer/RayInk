@@ -99,9 +99,83 @@ const MAXL: usize = 24;
 const N_CLS_DP: usize = 18;
 const N_CLS_START: usize = 26;
 const N_RDS: usize = 13;
+const N_STATES_DP: usize = N_CLS_DP * N_RDS; // 234
 const N_STATES_START: usize = N_CLS_START * N_RDS; // 338
 const RING_C: usize = 8;
 const END_DEDUP_SLOTS: usize = 1024;
+
+pub const BIS_SPLIT_L: [usize; 3] = [9, 7, 6];
+pub const K_SUF: usize = 8;
+pub const MAX_MID_PREF: usize = 24;
+
+#[derive(Clone, Copy)]
+pub struct SuffixEntry {
+    pub end: BState,
+    pub score: f32,
+    pub bits_suf: u64,
+    pub mn: [i8; 2],
+    pub mx: [i8; 2],
+    pub e_end: [i8; 2],
+    pub e_pre: [i8; 2],
+    pub s1: [i16; 2],
+    pub sq: [u16; 2],
+}
+
+#[derive(Clone, Copy)]
+pub struct MidPrefix {
+    pub mid_st: u16,
+    pub score: f32,
+    pub bits_pre: u32,
+    pub mn: i8,
+    pub mx: i8,
+    pub s1: i16,
+    pub sq: u16,
+    pub sidx: u8,
+}
+
+pub struct BisSuffixTable {
+    offsets: [u16; N_STATES_DP + 1],
+    entries: Box<[SuffixEntry]>,
+}
+
+impl BisSuffixTable {
+    #[inline]
+    pub fn entries_for(&self, mid_st: u16) -> &[SuffixEntry] {
+        let i = mid_st as usize;
+        &self.entries[self.offsets[i] as usize..self.offsets[i + 1] as usize]
+    }
+}
+
+/// Evaluate exact `fail_mask` from split `(MidPrefix, SuffixEntry)` statistics without re-simulating the track.
+#[inline]
+pub fn combined_fail_mask(m2_in: i32, mp: &MidPrefix, suf: &SuffixEntry) -> u8 {
+    let m2 = m2_in as i64;
+    let mut mask = 0u8;
+    for ph in 0..2usize {
+        let mn = (mp.mn as i64).min(suf.mn[ph] as i64);
+        let mx = (mp.mx as i64).max(suf.mx[ph] as i64);
+        let s1 = mp.s1 as i64 + suf.s1[ph] as i64;
+        let sq_a = mp.sq as i64 + suf.sq[ph] as i64;
+        let e_end = suf.e_end[ph] as i64;
+        let e_pre = suf.e_pre[ph] as i64;
+        let pk_a = mn.abs().max(mx.abs());
+        let pk_b = (m2 - mn).abs().max((m2 - mx).abs());
+        let sq_b = sq_a - 2 * m2 * s1 + BLOCK_CBS as i64 * m2 * m2;
+        if e_end.abs() >= (m2 - e_end).abs() {
+            mask |= 1 << (4 * ph);
+        }
+        if e_pre.abs() >= (m2 - e_pre).abs() {
+            mask |= 1 << (1 + 4 * ph);
+        }
+        if pk_a >= pk_b {
+            mask |= 1 << (2 + 4 * ph);
+        }
+        if sq_a >= sq_b {
+            mask |= 1 << (3 + 4 * ph);
+        }
+    }
+    mask
+}
 
 struct CompactTables {
     raw_to_compact: [i8; 128],
@@ -366,85 +440,8 @@ impl BlockSolver {
         }
     }
 
-    fn solve_beam_compact(&mut self, sp: &BlockSpec, starts: &[(BState, f32)], beam: f32) -> bool {
-        let rmax = sp.rds_max;
-        if rmax > 12 {
-            return false;
-        }
-        let nbits = sp.fixed.len();
-        debug_assert!(nbits == 26 || nbits == 46);
-        let nl = nbits / 2;
-        let sync_len = if sp.sync.is_some() { SYNC_CBS } else { 0 };
-        debug_assert_eq!(sp.c.len(), sync_len + nbits * 3 / 2);
-
-        let ct = self.ct;
-        let mut p0: Option<usize> = None;
-        let mut init_list = [(0u16, 0.0f32, 0usize); 64];
-        let mut n_init = 0usize;
-        if starts.len() > init_list.len() {
-            return false;
-        }
-        for (k, (st, sc0)) in starts.iter().enumerate() {
-            let (mut level, mut rds) = (st.level as i32, st.rds as i32);
-            let mut sc = *sc0;
-            let (mut prev, mut a, mut fl) = (st.prev, st.a as u32, st.fl as u32);
-            if let Some(sync) = &sp.sync {
-                for t in 0..SYNC_CBS {
-                    if sync[t] != 0 {
-                        level = -level;
-                    }
-                    rds += level;
-                    sc += level as f32 * sp.c[t];
-                }
-                prev = sync[SYNC_CBS - 1];
-                a = 0;
-                fl = 0;
-            }
-            if rds.abs() > rmax {
-                continue;
-            }
-            let p = (rds & 1) as usize;
-            match p0 {
-                None => p0 = Some(p),
-                Some(ep) if ep != p => return false,
-                _ => {}
-            }
-            let raw_cls = ((prev as usize) & 1) | (((level < 0) as usize) << 1) | ((a as usize) << 2) | ((fl as usize) << 5);
-            let c_cls = ct.raw_to_compact[raw_cls];
-            if c_cls < 0 {
-                return false;
-            }
-            let r_idx = ((rds - r_min_p(p, rmax)) >> 1) as usize;
-            let cid = (c_cls as usize * N_RDS + r_idx) as u16;
-            init_list[n_init] = (cid, sc, k);
-            n_init += 1;
-        }
-
-        let _ts = prof::timer(&prof::T_SOLVE);
-        count(&prof::N_SOLVE);
-        crate::dump::maybe_dump(sp, starts);
-        self.nbits = nbits;
-        self.sync_len = sync_len;
-        self.ends.clear();
-        self.cand.clear();
-        self.start_rds.clear();
-        for (st, _) in starts {
-            self.start_rds.push((st.level as i32, st.rds as i32));
-        }
-        if let Some(sync) = &sp.sync {
-            self.sync = *sync;
-        }
-        let Some(p0) = p0 else {
-            return true;
-        };
-
-        for slot in 0..RING_C {
-            for &cid in &self.touched_c[slot] {
-                self.cell_c[slot][cid as usize].score = NEG_INF;
-            }
-            self.touched_c[slot].clear();
-        }
-
+    #[inline(always)]
+    fn ensure_bmask_c(&mut self, rmax: i32) {
         if self.bmask_c_rmax != rmax {
             for pl in 0..4 {
                 for p in 0..2 {
@@ -465,23 +462,27 @@ impl BlockSolver {
             }
             self.bmask_c_rmax = rmax;
         }
+    }
 
-        self.end_gen = self.end_gen.wrapping_add(1);
-        if self.end_gen == 0 {
-            self.end_keys.fill(0);
-            self.end_gen = 1;
-        }
-
-        for i in 0..n_init {
-            let (cid, sc, k) = init_list[i];
-            self.relax_c(0, cid, sc, k as u16, 0, 0);
-        }
-
+    fn run_compact_layers(
+        &mut self,
+        sp: &BlockSpec,
+        p0: usize,
+        start_li: usize,
+        end_li: usize,
+        max_dst_li: usize,
+        beam: f32,
+        extract_dcw: bool,
+    ) {
+        let ct = self.ct;
+        let rmax = sp.rds_max;
+        let nbits = self.nbits;
+        let sync_len = self.sync_len;
         let rmin_pair = [r_min_p(0, rmax), r_min_p(1, rmax)];
         let diff_rmin_pair = [rmin_pair[0] - rmin_pair[1], rmin_pair[1] - rmin_pair[0]];
         let all_free = sp.fixed.iter().all(|&f| f == 2);
 
-        for li in 0..nl {
+        for li in start_li..end_li {
             let slot = li & (RING_C - 1);
             let p_cur = p0 ^ (li & 1);
             let rmin_cur = rmin_pair[p_cur];
@@ -558,12 +559,15 @@ impl BlockSolver {
                     wdelta[pl][wi] = lf * dot[W_CODE[prev][wi] as usize];
                 }
             }
-            let mut dmask = DMASK_FREE[room];
-            if !all_free {
-                dmask = 0;
-                for (di, d) in DCW.iter().enumerate() {
-                    if d.n == room + 2 && fits(d.bits, d.n, true) {
-                        dmask |= 1 << di;
+            let mut dmask = 0u16;
+            if extract_dcw {
+                dmask = DMASK_FREE[room];
+                if !all_free {
+                    dmask = 0;
+                    for (di, d) in DCW.iter().enumerate() {
+                        if d.n == room + 2 && fits(d.bits, d.n, true) {
+                            dmask |= 1 << di;
+                        }
                     }
                 }
             }
@@ -664,12 +668,15 @@ impl BlockSolver {
                     while m != 0 {
                         let wi = m.trailing_zeros() as usize;
                         m &= m - 1;
+                        let dl = ct.w_nl[wi] as usize;
+                        if li + dl > max_dst_li {
+                            continue;
+                        }
                         let lo = rds + ct.w_lo[c_cls][wi] as i32;
                         let hi = rds + ct.w_hi[c_cls][wi] as i32;
                         if (if side > 0 { hi } else { -lo }) > bound {
                             continue;
                         }
-                        let dl = ct.w_nl[wi] as usize;
                         let drds = ct.w_drds[c_cls][wi] as i32;
                         let dr_idx = if dl & 1 == 0 { drds >> 1 } else { (drds + diff_rmin) >> 1 };
                         let ncid = (ct.w_next_cls[c_cls][wi] as usize * N_RDS + r_idx + dr_idx as usize) as u16;
@@ -687,6 +694,9 @@ impl BlockSolver {
                         let wi = m.trailing_zeros() as usize;
                         m &= m - 1;
                         let dl = ct.w_nl[wi] as usize;
+                        if li + dl > max_dst_li {
+                            continue;
+                        }
                         let drds = ct.w_drds[c_cls][wi] as i32;
                         let dr_idx = if dl & 1 == 0 { drds >> 1 } else { (drds + diff_rmin) >> 1 };
                         let ncid = (ct.w_next_cls[c_cls][wi] as usize * N_RDS + r_idx + dr_idx as usize) as u16;
@@ -708,9 +718,441 @@ impl BlockSolver {
             self.layers[li].back = back;
             self.layers[li].src = src;
         }
+    }
 
+    fn solve_beam_compact(&mut self, sp: &BlockSpec, starts: &[(BState, f32)], beam: f32) -> bool {
+        let rmax = sp.rds_max;
+        if rmax > 12 {
+            return false;
+        }
+        let nbits = sp.fixed.len();
+        debug_assert!(nbits == 26 || nbits == 46);
+        let nl = nbits / 2;
+        let sync_len = if sp.sync.is_some() { SYNC_CBS } else { 0 };
+        debug_assert_eq!(sp.c.len(), sync_len + nbits * 3 / 2);
+
+        let ct = self.ct;
+        let mut p0: Option<usize> = None;
+        let mut init_list = [(0u16, 0.0f32, 0usize); 64];
+        let mut n_init = 0usize;
+        if starts.len() > init_list.len() {
+            return false;
+        }
+        for (k, (st, sc0)) in starts.iter().enumerate() {
+            let (mut level, mut rds) = (st.level as i32, st.rds as i32);
+            let mut sc = *sc0;
+            let (mut prev, mut a, mut fl) = (st.prev, st.a as u32, st.fl as u32);
+            if let Some(sync) = &sp.sync {
+                for t in 0..SYNC_CBS {
+                    if sync[t] != 0 {
+                        level = -level;
+                    }
+                    rds += level;
+                    sc += level as f32 * sp.c[t];
+                }
+                prev = sync[SYNC_CBS - 1];
+                a = 0;
+                fl = 0;
+            }
+            if rds.abs() > rmax {
+                continue;
+            }
+            let p = (rds & 1) as usize;
+            match p0 {
+                None => p0 = Some(p),
+                Some(ep) if ep != p => return false,
+                _ => {}
+            }
+            let raw_cls = ((prev as usize) & 1) | (((level < 0) as usize) << 1) | ((a as usize) << 2) | ((fl as usize) << 5);
+            let c_cls = ct.raw_to_compact[raw_cls];
+            if c_cls < 0 {
+                return false;
+            }
+            let r_idx = ((rds - r_min_p(p, rmax)) >> 1) as usize;
+            let cid = (c_cls as usize * N_RDS + r_idx) as u16;
+            init_list[n_init] = (cid, sc, k);
+            n_init += 1;
+        }
+
+        let _ts = prof::timer(&prof::T_SOLVE);
+        count(&prof::N_SOLVE);
+        crate::dump::maybe_dump(sp, starts);
+        self.nbits = nbits;
+        self.sync_len = sync_len;
+        self.ends.clear();
+        self.cand.clear();
+        self.start_rds.clear();
+        for (st, _) in starts {
+            self.start_rds.push((st.level as i32, st.rds as i32));
+        }
+        if let Some(sync) = &sp.sync {
+            self.sync = *sync;
+        }
+        let Some(p0) = p0 else {
+            return true;
+        };
+
+        for slot in 0..RING_C {
+            for &cid in &self.touched_c[slot] {
+                self.cell_c[slot][cid as usize].score = NEG_INF;
+            }
+            self.touched_c[slot].clear();
+        }
+        self.ensure_bmask_c(rmax);
+
+        self.end_gen = self.end_gen.wrapping_add(1);
+        if self.end_gen == 0 {
+            self.end_keys.fill(0);
+            self.end_gen = 1;
+        }
+
+        for i in 0..n_init {
+            let (cid, sc, k) = init_list[i];
+            self.relax_c(0, cid, sc, k as u16, 0, 0);
+        }
+
+        self.run_compact_layers(sp, p0, 0, nl, nl, beam, true);
         prof::add(&prof::N_CAND, self.ends.len() as u64);
         true
+    }
+
+    /// Run prefix DP up to `l_split` for a fixed-BIS block and extract top `<= MAX_MID_PREF`
+    /// prefix paths for suffix-memo assembly. Returns `None` if fallback to full 23-layer DP is needed.
+    pub fn solve_prefix_compact(
+        &mut self,
+        sp: &BlockSpec,
+        starts: &[(BState, f32)],
+        l_split: usize,
+        mid_thr_margin: f32,
+        out_mids: &mut Vec<MidPrefix>,
+    ) -> Option<i32> {
+        out_mids.clear();
+        let rmax = sp.rds_max;
+        if rmax > 12 || sp.fixed.len() != 46 || sp.sync.is_some() || starts.len() > 64 {
+            return None;
+        }
+        let ct = self.ct;
+        let mut p0: Option<usize> = None;
+        let mut init_list = [(0u16, 0.0f32, 0usize); 64];
+        let mut n_init = 0usize;
+        for (k, (st, sc0)) in starts.iter().enumerate() {
+            let (level, rds) = (st.level as i32, st.rds as i32);
+            if rds.abs() > rmax {
+                continue;
+            }
+            let p = (rds & 1) as usize;
+            match p0 {
+                None => p0 = Some(p),
+                Some(ep) if ep != p => return None,
+                _ => {}
+            }
+            let raw_cls = ((st.prev as usize) & 1)
+                | (((level < 0) as usize) << 1)
+                | ((st.a as usize) << 2)
+                | ((st.fl as usize) << 5);
+            let c_cls = ct.raw_to_compact[raw_cls];
+            if c_cls < 0 {
+                return None;
+            }
+            let r_idx = ((rds - r_min_p(p, rmax)) >> 1) as usize;
+            let cid = (c_cls as usize * N_RDS + r_idx) as u16;
+            init_list[n_init] = (cid, *sc0, k);
+            n_init += 1;
+        }
+
+        let _ts = prof::timer(&prof::T_SOLVE);
+        count(&prof::N_SOLVE);
+        self.nbits = 46;
+        self.sync_len = 0;
+        self.start_rds.clear();
+        for (st, _) in starts {
+            self.start_rds.push((st.level as i32, st.rds as i32));
+        }
+        let p0 = p0?;
+
+        for slot in 0..RING_C {
+            for &cid in &self.touched_c[slot] {
+                self.cell_c[slot][cid as usize].score = NEG_INF;
+            }
+            self.touched_c[slot].clear();
+        }
+        self.ensure_bmask_c(rmax);
+
+        for i in 0..n_init {
+            let (cid, sc, k) = init_list[i];
+            self.relax_c(0, cid, sc, k as u16, 0, 0);
+        }
+
+        self.run_compact_layers(sp, p0, 0, l_split, l_split, sp.beam, false);
+
+        let l_slot = l_split & (RING_C - 1);
+        let touched_mid = std::mem::take(&mut self.touched_c[l_slot]);
+        let mut cands = [(0u16, 0.0f32, 0u32); N_STATES_DP];
+        let mut n_cand = 0usize;
+        let mut best_mid = NEG_INF;
+        for &cid in &touched_mid {
+            let c = unsafe { *self.cell_c.get_unchecked(l_slot).get_unchecked(cid as usize) };
+            unsafe { self.cell_c.get_unchecked_mut(l_slot).get_unchecked_mut(cid as usize).score = NEG_INF };
+            if (cid as usize) < N_STATES_DP && c.score > -1e29 {
+                cands[n_cand] = (cid, c.score, c.bp);
+                best_mid = best_mid.max(c.score);
+                n_cand += 1;
+            }
+        }
+        self.touched_c[l_slot] = touched_mid;
+        self.touched_c[l_slot].clear();
+        if n_cand == 0 {
+            return Some(p0 as i32);
+        }
+
+        let thr = best_mid - mid_thr_margin;
+        let mut keep_n = 0usize;
+        for i in 0..n_cand {
+            if cands[i].1 >= thr {
+                cands.swap(keep_n, i);
+                keep_n += 1;
+            }
+        }
+        cands[..keep_n].sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        if keep_n > MAX_MID_PREF {
+            keep_n = MAX_MID_PREF;
+        }
+
+        for &(mid_st, score, bp0) in &cands[..keep_n] {
+            let mut words = [(0u8, 0u16, 0u8); 16];
+            let mut nw = 0usize;
+            let (f, w, s) = Cell::unpack(bp0);
+            words[nw] = (s, f, w);
+            nw += 1;
+            let mut li = s as usize;
+            let mut idx = f as usize;
+            while li > 0 {
+                let l = &self.layers[li];
+                let (pf, pw) = l.back[idx];
+                let ps = l.src[idx];
+                words[nw] = (ps, pf, pw);
+                nw += 1;
+                li = ps as usize;
+                idx = pf as usize;
+            }
+            let sidx = self.layers[0].back[idx].0 as usize;
+            let (mut level, mut rds) = self.start_rds[sidx];
+            let (mut mn, mut mx) = (i32::MAX, i32::MIN);
+            let (mut s1, mut sq) = (0i32, 0i32);
+            let mut bits_pre = 0u32;
+            for k in (0..nw).rev() {
+                let (wl, widx, word) = words[k];
+                let prev = (self.layers[wl as usize].states[widx as usize] & 1) as usize;
+                let wd = &WORDS[word as usize];
+                bits_pre = (bits_pre << wd.n) | wd.bits as u32;
+                let ka = &CODES[if wd.code == C11 { C11 + prev } else { wd.code }];
+                for &c in &ka.c[..ka.len] {
+                    if c != 0 {
+                        level = -level;
+                    }
+                    rds += level;
+                    mn = mn.min(rds);
+                    mx = mx.max(rds);
+                    s1 += rds;
+                    sq += rds * rds;
+                }
+            }
+            out_mids.push(MidPrefix {
+                mid_st,
+                score,
+                bits_pre,
+                mn: mn as i8,
+                mx: mx as i8,
+                s1: s1 as i16,
+                sq: sq as u16,
+                sidx: sidx as u8,
+            });
+        }
+        Some(p0 as i32)
+    }
+
+    /// Precompute suffix transitions `[l_split .. 23)` across all `234` intermediate states
+    /// for one quantized `(sk, phi)` BIS block.
+    pub fn build_suffix_table_for_phi(
+        &mut self,
+        gm: i32,
+        gs: i32,
+        rmax: i32,
+        emargin: i32,
+        beam_pen_thr: f32,
+        sigma0: i32,
+        sk: usize,
+        c: &[f32; BLOCK_CBS],
+    ) -> BisSuffixTable {
+        let j = (sk + 1) * 7;
+        let l_split = BIS_SPLIT_L[sk];
+        let p0 = j & 1;
+        let sig = if j % 2 == 0 { sigma0 } else { -sigma0 };
+        let free46 = [2u8; 46];
+        let spec = BlockSpec {
+            c,
+            sync: None,
+            fixed: &free46,
+            sig,
+            gm,
+            gs,
+            rds_max: rmax,
+            cap: None,
+            m2_in: None,
+            emargin,
+            end_req: None,
+            end_level: None,
+            beam: 0.0,
+        };
+
+        for slot in 0..RING_C {
+            for &cid in &self.touched_c[slot] {
+                self.cell_c[slot][cid as usize].score = NEG_INF;
+            }
+            self.touched_c[slot].clear();
+        }
+        self.ensure_bmask_c(rmax);
+        self.nbits = 46;
+        self.sync_len = 0;
+
+        let ct = self.ct;
+        let rmin_mid = r_min_p(p0 ^ (l_split & 1), rmax);
+        let mut offsets = [0u16; N_STATES_DP + 1];
+        let mut entries = Vec::with_capacity(N_STATES_DP * K_SUF);
+        let mut track_suf = [0i32; 52];
+        let mut alt = [0i32; 12];
+
+        for mid_st in 0..N_STATES_DP {
+            let c_cls = mid_st / N_RDS;
+            let r_idx = mid_st - c_cls * N_RDS;
+            let rds0 = rmin_mid + 2 * r_idx as i32;
+            if rds0.abs() > rmax {
+                offsets[mid_st + 1] = entries.len() as u16;
+                continue;
+            }
+
+            self.ends.clear();
+            self.end_gen = self.end_gen.wrapping_add(1);
+            if self.end_gen == 0 {
+                self.end_keys.fill(0);
+                self.end_gen = 1;
+            }
+            self.relax_c(l_split & (RING_C - 1), mid_st as u16, 0.0, 0, 0, 0);
+            self.run_compact_layers(&spec, p0, l_split, 23, 23, 0.0, true);
+
+            if !self.ends.is_empty() {
+                self.ends.sort_unstable_by(|a, b| b.score.total_cmp(&a.score));
+                let thr = self.ends[0].score - beam_pen_thr;
+                let nk = self.ends.len().min(K_SUF);
+                let raw0 = ct.compact_to_raw[c_cls];
+                let level0 = if (raw0 >> 1) & 1 == 1 { -1 } else { 1 };
+                for k in 0..nk {
+                    let e = self.ends[k];
+                    if e.score < thr {
+                        break;
+                    }
+                    let mut words = [(0u8, 0u16, 0u8); MAXL + 1];
+                    let mut nw = 0usize;
+                    let (mut li, mut idx) = (e.from_layer as usize, e.from_idx as usize);
+                    words[nw] = (li as u8, idx as u16, 16 + e.dcw);
+                    nw += 1;
+                    while li > l_split {
+                        let l = &self.layers[li];
+                        let (f, w) = l.back[idx];
+                        let s = l.src[idx] as usize;
+                        words[nw] = (s as u8, f, w);
+                        nw += 1;
+                        li = s;
+                        idx = f as usize;
+                    }
+
+                    let mut level = level0;
+                    let mut rds = rds0;
+                    let mut tp = 0usize;
+                    let mut alt_len = 0usize;
+                    let mut bits_suf = 0u64;
+                    for i in (0..nw).rev() {
+                        let (wl, widx, word) = words[i];
+                        let prev = (self.layers[wl as usize].states[widx as usize] & 1) as usize;
+                        let (wb, n, ca, cb) = if word >= 16 {
+                            let d = &DCW[(word - 16) as usize];
+                            (
+                                d.bits,
+                                d.n,
+                                if d.a == C11 { C11 + prev } else { d.a },
+                                Some(if d.b == C11 { C11 + prev } else { d.b }),
+                            )
+                        } else {
+                            let w = &WORDS[word as usize];
+                            (w.bits, w.n, if w.code == C11 { C11 + prev } else { w.code }, None)
+                        };
+                        bits_suf = (bits_suf << n) | wb as u64;
+                        if let Some(cb) = cb {
+                            let kb = &CODES[cb];
+                            let (mut lv, mut r2) = (level, rds);
+                            for t in 0..kb.len {
+                                if kb.c[t] != 0 {
+                                    lv = -lv;
+                                }
+                                r2 += lv;
+                                alt[t] = r2;
+                            }
+                            alt_len = kb.len;
+                        }
+                        let ka = &CODES[ca];
+                        for &cc in &ka.c[..ka.len] {
+                            if cc != 0 {
+                                level = -level;
+                            }
+                            rds += level;
+                            track_suf[tp] = rds;
+                            tp += 1;
+                        }
+                    }
+
+                    let dc_bit = (bits_suf & 1) as usize;
+                    let mut entry = SuffixEntry {
+                        end: e.st,
+                        score: e.score,
+                        bits_suf,
+                        mn: [0; 2],
+                        mx: [0; 2],
+                        e_end: [0; 2],
+                        e_pre: [0; 2],
+                        s1: [0; 2],
+                        sq: [0; 2],
+                    };
+                    for ph in 0..2usize {
+                        let sw = if ph != dc_bit { tp - alt_len } else { tp };
+                        let (mut mn, mut mx) = (i32::MAX, i32::MIN);
+                        let (mut s1, mut sq) = (0i32, 0i32);
+                        let (mut e_end, mut e_pre) = (0i32, 0i32);
+                        for q in 0..tp {
+                            let x = if q < sw { track_suf[q] } else { alt[q - sw] };
+                            mn = mn.min(x);
+                            mx = mx.max(x);
+                            s1 += x;
+                            sq += x * x;
+                            if q + 1 == tp {
+                                e_end = x;
+                            }
+                            if q + 4 == tp {
+                                e_pre = x;
+                            }
+                        }
+                        entry.mn[ph] = mn as i8;
+                        entry.mx[ph] = mx as i8;
+                        entry.e_end[ph] = e_end as i8;
+                        entry.e_pre[ph] = e_pre as i8;
+                        entry.s1[ph] = s1 as i16;
+                        entry.sq[ph] = sq as u16;
+                    }
+                    entries.push(entry);
+                }
+            }
+            offsets[mid_st + 1] = entries.len() as u16;
+        }
+        BisSuffixTable { offsets, entries: entries.into_boxed_slice() }
     }
 
     fn solve_beam_wide(&mut self, sp: &BlockSpec, starts: &[(BState, f32)], beam: f32) {

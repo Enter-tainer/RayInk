@@ -29,6 +29,8 @@ pub struct LockParams {
     pub tkeep: usize,
     /// in-block beam (score units; 0 = exact block trellis)
     pub beam_in: f32,
+    /// opt-in split-layer suffix memo for fixed-BIS blocks (7, 14, 21)
+    pub bis_suffix: bool,
 }
 
 impl Default for LockParams {
@@ -46,6 +48,7 @@ impl Default for LockParams {
             phi_bins: 128,
             tkeep: 12,
             beam_in: 0.0,
+            bis_suffix: false,
         }
     }
 }
@@ -182,11 +185,42 @@ const SHARDS: usize = 256;
 type MemoMap = HashMap<MemoKey, Arc<[Trans]>, BuildHasherDefault<FastHasher>>;
 type Shard = RwLock<MemoMap>;
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SufKey {
+    dbin: i32,
+    phi: u16,
+    sk: u8,
+    sig: i8,
+    lp_sig: u64,
+}
+
+type BisSufMap = HashMap<SufKey, Arc<BisSuffixTable>, BuildHasherDefault<FastHasher>>;
+type BisSufShard = RwLock<BisSufMap>;
+
 /// Process-wide memo of block transfer functions, shared by all planner threads.
 /// (All planners of one run use the same lock parameters.)
 fn shared_memo() -> &'static Vec<Shard> {
     static M: OnceLock<Vec<Shard>> = OnceLock::new();
     M.get_or_init(|| (0..SHARDS).map(|_| RwLock::new(MemoMap::default())).collect())
+}
+
+fn shared_bis_suffix() -> &'static Vec<BisSufShard> {
+    static S: OnceLock<Vec<BisSufShard>> = OnceLock::new();
+    S.get_or_init(|| (0..SHARDS).map(|_| RwLock::new(BisSufMap::default())).collect())
+}
+
+#[inline]
+fn hash_lp_sig(lp: &LockParams) -> u64 {
+    let mut h = FastHasher::default();
+    h.write_u32(lp.g_m as u32);
+    h.write_u32(lp.g_s as u32);
+    h.write_u32(lp.rds_max as u32);
+    h.write_u32(lp.emargin as u32);
+    h.write_u32(lp.beam.to_bits());
+    h.write_u32(lp.penalty.to_bits());
+    h.write_u32(lp.phi_bins);
+    h.write_u32(lp.sigma0 as u32);
+    h.finish()
 }
 
 /// Shard by the block identity only, so that every start state of one block uses
@@ -211,6 +245,7 @@ pub struct Planner {
     pub wide: Option<LockParams>,
     solver: BlockSolver,
     memo: MemoMap,
+    bis_suf_memo: BisSufMap,
     merge: MergeTable,
     /// kept boundary nodes of the current plan, one flat arena (a Vec per block made
     /// ~12 000 allocations and tens of MB of slack capacity per cluster)
@@ -218,6 +253,8 @@ pub struct Planner {
     layer_at: Vec<u32>,
     cand: Vec<Node>,
     next: Vec<Node>,
+    mids_buf: Vec<MidPrefix>,
+    suf_cand_buf: Vec<(BState, f32, u16, u16)>,
     pathbuf: PathInfo,
     pub memo_hits: u64,
     pub memo_miss: u64,
@@ -314,15 +351,69 @@ impl Planner {
             wide: None,
             solver: BlockSolver::new(),
             memo: MemoMap::default(),
+            bis_suf_memo: BisSufMap::default(),
             merge: MergeTable::new(),
             arena: Vec::with_capacity(1 << 15),
             layer_at: Vec::with_capacity(1 << 13),
             cand: Vec::with_capacity(4096),
             next: Vec::with_capacity(512),
+            mids_buf: Vec::with_capacity(MAX_MID_PREF),
+            suf_cand_buf: Vec::with_capacity(256),
             pathbuf: PathInfo::new(),
             memo_hits: 0,
             memo_miss: 0,
             direct: 0,
+        }
+    }
+
+    fn get_or_build_bis_suffix(&mut self, lp: &LockParams, key: SufKey, dq: f64) -> Arc<BisSuffixTable> {
+        if let Some(t) = self.bis_suf_memo.get(&key) {
+            return Arc::clone(t);
+        }
+        if self.shared {
+            let sh_idx = shard_of_block(key.dbin, key.phi, 20 + key.sk, key.sig);
+            let sh = &shared_bis_suffix()[sh_idx];
+            if let Some(t) = sh.read().unwrap().get(&key) {
+                let t = Arc::clone(t);
+                if self.bis_suf_memo.len() < 16_384 {
+                    self.bis_suf_memo.insert(key, Arc::clone(&t));
+                }
+                return t;
+            }
+            let mut c = [0f32; BLOCK_CBS];
+            fill_cbuf(&mut c, key.phi as f64 / lp.phi_bins as f64, dq);
+            let t = Arc::new(self.solver.build_suffix_table_for_phi(
+                lp.g_m,
+                lp.g_s,
+                lp.rds_max.min(12),
+                lp.emargin,
+                lp.beam + lp.penalty + 4.0,
+                lp.sigma0,
+                key.sk as usize,
+                &c,
+            ));
+            sh.write().unwrap().insert(key, Arc::clone(&t));
+            if self.bis_suf_memo.len() < 16_384 {
+                self.bis_suf_memo.insert(key, Arc::clone(&t));
+            }
+            t
+        } else {
+            let mut c = [0f32; BLOCK_CBS];
+            fill_cbuf(&mut c, key.phi as f64 / lp.phi_bins as f64, dq);
+            let t = Arc::new(self.solver.build_suffix_table_for_phi(
+                lp.g_m,
+                lp.g_s,
+                lp.rds_max.min(12),
+                lp.emargin,
+                lp.beam + lp.penalty + 4.0,
+                lp.sigma0,
+                key.sk as usize,
+                &c,
+            ));
+            if self.bis_suf_memo.len() < 16_384 {
+                self.bis_suf_memo.insert(key, Arc::clone(&t));
+            }
+            t
         }
     }
 
@@ -691,16 +782,92 @@ impl Planner {
                         end_level,
                         beam: lp.beam_in,
                     };
-                    {
-                        let _tsc = prof::timer(&prof::T_SCALL_DIRECT);
-                        count(&prof::N_SCALL_DIRECT);
-                        self.solver.solve(&spec, &starts);
-                    }
-                    self.solver.ends.sort_unstable_by(|x, y| y.score.total_cmp(&x.score));
-                    let best_e = self.solver.ends.first().map_or(f32::NEG_INFINITY, |e| e.score);
                     let mut b_clean = f32::NEG_INFINITY;
                     let mut repairs: Vec<(usize, BState)> = Vec::new();
+                    let mut used_bis_suf = false;
+
+                    if lp.bis_suffix
+                        && bis_nonzero
+                        && (j == 7 || j == 14 || j == 21)
+                        && !last
+                        && ereq.is_none()
+                        && lp.rds_max <= 12
                     {
+                        let sk = j / 7 - 1;
+                        let l_split = BIS_SPLIT_L[sk];
+                        let nphi = lp.phi_bins as f64;
+                        let phi = ((phase_b.rem_euclid(1.0) * nphi).round() as u32 % lp.phi_bins) as u16;
+                        let suf_key = SufKey {
+                            dbin: bt.dbin,
+                            phi,
+                            sk: sk as u8,
+                            sig: sig as i8,
+                            lp_sig: hash_lp_sig(lp),
+                        };
+                        let suf_table = self.get_or_build_bis_suffix(lp, suf_key, bt.dq);
+                        let mut mids = std::mem::take(&mut self.mids_buf);
+                        let mid_thr_margin = (lp.beam + 6.0).max(12.0);
+                        let p0_opt = {
+                            let _tsc = prof::timer(&prof::T_SCALL_DIRECT);
+                            count(&prof::N_SCALL_DIRECT);
+                            self.solver.solve_prefix_compact(&spec, &starts, l_split, mid_thr_margin, &mut mids)
+                        };
+                        if p0_opt == Some((j & 1) as i32) && !mids.is_empty() {
+                            self.merge.begin();
+                            self.suf_cand_buf.clear();
+                            for (mi, mp) in mids.iter().enumerate() {
+                                for (ki, suf) in suf_table.entries_for(mp.mid_st).iter().enumerate() {
+                                    let tot_sc = mp.score + suf.score;
+                                    let (si, is_new) = self.merge.slot(suf.end.pack(), self.suf_cand_buf.len());
+                                    let item = (suf.end, tot_sc, mi as u16, ki as u16);
+                                    if is_new {
+                                        self.suf_cand_buf.push(item);
+                                    } else if tot_sc > self.suf_cand_buf[si].1 {
+                                        self.suf_cand_buf[si] = item;
+                                    }
+                                }
+                            }
+                            if !self.suf_cand_buf.is_empty() {
+                                used_bis_suf = true;
+                                self.suf_cand_buf.sort_unstable_by(|x, y| y.1.total_cmp(&x.1));
+                                let best_e = self.suf_cand_buf[0].1;
+                                let suf_nbits = 46 - 2 * l_split;
+                                let _td = prof::timer(&prof::T_DEND);
+                                prof::add(&prof::N_DEND, self.suf_cand_buf.len() as u64);
+                                for &(est, tot_sc, mi, ki) in &self.suf_cand_buf {
+                                    if tot_sc < best_e - lp.beam - lp.penalty || tot_sc < b_clean - lp.beam {
+                                        break;
+                                    }
+                                    count(&prof::N_DEND_PASS);
+                                    let mp = &mids[mi as usize];
+                                    let suf = &suf_table.entries_for(mp.mid_st)[ki as usize];
+                                    let bits = ((mp.bits_pre as u64) << suf_nbits) | suf.bits_suf;
+                                    let sst = cur[mp.sidx as usize].st;
+                                    let fail = if sst.m2 == NO_M2 {
+                                        0
+                                    } else {
+                                        combined_fail_mask(sst.m2 as i32, mp, suf)
+                                    };
+                                    if fail == 0 {
+                                        b_clean = b_clean.max(tot_sc);
+                                    } else if lp.repair {
+                                        repairs.push((cand.len(), est));
+                                    }
+                                    cand.push(Node { st: est, score: tot_sc, from: mp.sidx as u32, bits, fail });
+                                }
+                            }
+                        }
+                        self.mids_buf = mids;
+                    }
+
+                    if !used_bis_suf {
+                        {
+                            let _tsc = prof::timer(&prof::T_SCALL_DIRECT);
+                            count(&prof::N_SCALL_DIRECT);
+                            self.solver.solve(&spec, &starts);
+                        }
+                        self.solver.ends.sort_unstable_by(|x, y| y.score.total_cmp(&x.score));
+                        let best_e = self.solver.ends.first().map_or(f32::NEG_INFINITY, |e| e.score);
                         let _td = prof::timer(&prof::T_DEND);
                         prof::add(&prof::N_DEND, self.solver.ends.len() as u64);
                         for k in 0..self.solver.ends.len() {
@@ -721,6 +888,7 @@ impl Planner {
                             cand.push(Node { st: e.st, score: e.score, from: p.start as u32, bits: p.bits, fail });
                         }
                     }
+
                     {
                         let _tr = prof::timer(&prof::T_DREP);
                         for (ci, est) in repairs {
@@ -777,6 +945,7 @@ impl Planner {
             if !memoizable {
                 // the direct branch builds `cand` first (repairs index into it)
                 let _tm = prof::timer(&prof::T_MERGE);
+                self.merge.begin();
                 for n in &cand {
                     if let Some(req) = &ereq {
                         if n.st != *req {

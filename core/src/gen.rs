@@ -76,6 +76,9 @@ pub struct LockSpec {
     /// in-block beam; 0 = exact (slower)
     #[serde(default)]
     pub beam_in: f32,
+    /// opt-in split-layer suffix memo for fixed-BIS blocks
+    #[serde(default)]
+    pub bis_suffix: bool,
 }
 
 impl Default for LockSpec {
@@ -99,6 +102,7 @@ impl LockSpec {
             phi_bins: self.phi_bins,
             tkeep: self.tkeep,
             beam_in: self.beam_in,
+            bis_suffix: self.bis_suffix,
         }
     }
     /// Boundary state every cluster reaches after the bridge blocks of its first frame:

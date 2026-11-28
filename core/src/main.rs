@@ -2,7 +2,7 @@ use rayink_core::{gen, verify};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  rayink-core gen <job.json>\n  rayink-core verify <job.json> [--variants-every N] [--acc <file> <nr> <nt> <r_in_mm> <r_out_mm>] [--dump <file> <first> <count>]\n  rayink-core geom <job.json> <n> <x_max>"
+        "usage:\n  rayink-core gen <job.json> [--bis-suffix]\n  rayink-core verify <job.json> [--variants-every N] [--acc <file> <nr> <nt> <r_in_mm> <r_out_mm>] [--dump <file> <first> <count>]\n  rayink-core geom <job.json> <n> <x_max>"
     );
     std::process::exit(2)
 }
@@ -13,12 +13,18 @@ fn main() {
         usage();
     }
     let text = std::fs::read_to_string(&args[2]).expect("read job file");
-    let job: gen::Job = serde_json::from_str(&text).expect("parse job file");
+    let mut job: gen::Job = serde_json::from_str(&text).expect("parse job file");
     if job.threads > 0 {
         rayon::ThreadPoolBuilder::new().num_threads(job.threads).build_global().unwrap();
     }
     match args[1].as_str() {
         "gen" => {
+            for a in &args[3..] {
+                match a.as_str() {
+                    "--bis-suffix" => job.lock.bis_suffix = true,
+                    _ => usage(),
+                }
+            }
             let st = gen::generate(&job, true);
             println!("{}", serde_json::to_string_pretty(&st).unwrap());
         }

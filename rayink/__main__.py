@@ -360,9 +360,9 @@ def cmd_generate(a):
         clusters, clusters * 65536 / 2 ** 30, r_first, float(sp.radius_of_cluster(off + clusters)), a.out))
     if a.gpu:
         st = runner.generate_gpu(job, dll=a.gpu_dll, batch=a.gpu_batch, warmup=a.gpu_warmup,
-                                 bis_suffix=a.gpu_bis_suffix)
+                                 bis_suffix=a.gpu_bis_suffix or a.bis_suffix)
     else:
-        st = runner.generate(job)
+        st = runner.generate(job, bis_suffix=a.bis_suffix)
     print(json.dumps(st, indent=1))
     json.dump(st, open(a.out + ".gen.json", "w"), indent=1)
 
@@ -598,12 +598,14 @@ def main(argv=None):
     g = sub.add_parser("generate", help="image or test card -> user data image")
     add_common(g)
     add_artwork_args(g)
+    g.add_argument("--bis-suffix", action="store_true",
+                   help="enable opt-in split-layer suffix memo for fixed-BIS blocks (CPU or GPU)")
     g.add_argument("--gpu", action="store_true", help="use CUDA generator (gpugen + %s)" % default_gpugen_lib)
     g.add_argument("--gpu-dll", default=default_gpugen_lib, help="path to CUDA generator shared library")
     g.add_argument("--gpu-batch", type=int, default=0, help="clusters per GPU batch (0 = auto)")
     g.add_argument("--gpu-warmup", type=int, default=0, help="CPU warmup clusters for memo table (0 = auto)")
     g.add_argument("--gpu-bis-suffix", action="store_true",
-                   help="enable precomputed suffix-memo acceleration for BIS blocks (~7x GPU solver)")
+                   help="enable precomputed suffix-memo acceleration for BIS blocks on GPU")
     g.set_defaults(fn=cmd_generate)
     c = sub.add_parser("card", help="ring test card: modes, drive models and index rings side by side")
     add_common(c)
