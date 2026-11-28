@@ -57,6 +57,8 @@ RayInk synthesizes a standard Blu-ray user-data image (64 KiB per cluster, start
 
 ### 1. Build & Install
 
+With Nix flakes enabled (Linux or Apple Silicon macOS), run `nix build` and use `./result/bin/rayink` for the commands below. The package includes the Python CLI and its compiled Rust core.
+
 ```bash
 # Build the Rust solver & shared library
 cargo build --release --manifest-path core/Cargo.toml

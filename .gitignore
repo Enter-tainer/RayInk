@@ -9,6 +9,7 @@ __pycache__/
 build/
 dist/
 core/target/
+/result
 
 # Generated user-data images, previews, calibration cache, temporary scratch (can be tens of GB)
 out/

@@ -30,8 +30,7 @@ def ensure_built():
 
 def _run(cmd, job, extra=(), quiet=False):
     ensure_built()
-    os.makedirs(TMP_DIR, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", suffix=".json", dir=TMP_DIR, delete=False) as f:
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
         json.dump(job, f)
         path = f.name
     try:
@@ -50,8 +49,7 @@ def generate_gpu(job, dll=None, batch=0, warmup=0, bis_suffix=False, quiet=False
     ensure_built()
     if not os.path.exists(GPUGEN_BIN):
         raise FileNotFoundError("gpugen binary not found: %s (build with cargo build --release)" % GPUGEN_BIN)
-    os.makedirs(TMP_DIR, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", suffix=".json", dir=TMP_DIR, delete=False) as f:
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
         json.dump(job, f)
         path = f.name
     extra = ["--json"]
@@ -86,8 +84,7 @@ def verify_gpu(job, variants_every=64, acc=None, dll=None, batch=0, quiet=False)
     ensure_built()
     if not os.path.exists(VGPU_BIN):
         raise FileNotFoundError("vgpu binary not found: %s (build with cargo build --release)" % VGPU_BIN)
-    os.makedirs(TMP_DIR, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", suffix=".json", dir=TMP_DIR, delete=False) as f:
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
         json.dump(job, f)
         path = f.name
     extra = ["--json", "--variants-every", str(variants_every)]
