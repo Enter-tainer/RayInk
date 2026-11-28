@@ -1,0 +1,6 @@
+line-length = 160
+
+[lint]
+select = ["F", "E9", "B", "W"]
+# constants are star-imported from rayink.ref.bdconst on purpose; zip(strict=) is not needed here
+ignore = ["F403", "F405", "B905"]

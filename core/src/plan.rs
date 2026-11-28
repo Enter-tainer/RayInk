@@ -1,0 +1,837 @@
+//! Dynamic programme over DC blocks for a span of frames, with memoised
+//! single-colour block transfer functions.
+
+use crate::block::*;
+use crate::consts::*;
+use crate::prof::{self, count};
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::sync::{Arc, OnceLock, RwLock};
+
+#[derive(Clone, Debug)]
+pub struct LockParams {
+    pub g_m: i32,
+    pub g_s: i32,
+    pub rds_max: i32,
+    pub emargin: i32,
+    /// max boundary states kept per DC block
+    pub keep: usize,
+    /// boundary states worse than best - beam are dropped
+    pub beam: f32,
+    /// try to repair transitions that are not robust under peak / sum-of-squares drives
+    pub repair: bool,
+    /// score penalty for a transition that stays non-robust
+    pub penalty: f32,
+    pub sigma0: i32,
+    /// phase bins per cycle used for memoisation
+    pub phi_bins: u32,
+    /// max transitions stored per memoised (block, start state)
+    pub tkeep: usize,
+    /// in-block beam (score units; 0 = exact block trellis)
+    pub beam_in: f32,
+}
+
+impl Default for LockParams {
+    fn default() -> Self {
+        LockParams {
+            g_m: 3,
+            g_s: 0,
+            rds_max: 12,
+            emargin: 2,
+            keep: 24,
+            beam: 6.0,
+            repair: true,
+            penalty: 30.0,
+            sigma0: 1,
+            phi_bins: 128,
+            tkeep: 12,
+            beam_in: 0.0,
+        }
+    }
+}
+
+/// Target of one DC block inside a frame.
+#[derive(Clone, Copy, Debug)]
+pub struct BlockTarget {
+    /// phase (cycles) of the grating at the centre of the block's first channel bit
+    pub phase_b: f64,
+    /// phase advance per channel bit (cycles)
+    pub dphase: f64,
+    /// quantised phase advance per channel bit (memoisation) and its reconstruction
+    pub dbin: i32,
+    pub dq: f64,
+}
+
+/// Target of one frame: per-DC-block grating phase and frequency.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameJob {
+    pub frame_no: usize,
+    pub bis: [u8; 3],
+    pub blocks: [BlockTarget; DC_PER_FRAME],
+}
+
+impl FrameJob {
+    /// Uniform frame target: one pattern across all 28 DC blocks (with optional per-block phase offsets).
+    pub fn uniform(frame_no: usize, bis: [u8; 3], phase0: f64, dphase: f64, boff: [f32; DC_PER_FRAME]) -> FrameJob {
+        let (dbin, dq) = phase_bin(dphase);
+        let mut blocks = [BlockTarget { phase_b: 0.0, dphase, dbin, dq }; DC_PER_FRAME];
+        for j in 0..DC_PER_FRAME {
+            let cb0 = block_range(j).2;
+            blocks[j].phase_b = phase0 + dphase * cb0 as f64 + boff[j] as f64;
+        }
+        FrameJob { frame_no, bis, blocks }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Trans {
+    end: BState,
+    score: f32,
+    bits: u64,
+    fail: u8,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MemoKey {
+    dbin: i32,
+    phi: u16,
+    kind: u8,
+    sig: i8,
+    start: u32,
+}
+
+impl Hash for MemoKey {
+    // only affects bucket choice: equality stays field-wise, so this is exact
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        h.write_u32(self.start);
+        h.write_u32(self.dbin as u32);
+        h.write_u32((self.phi as u32) | ((self.kind as u32) << 16) | ((self.sig as u8 as u32) << 24));
+    }
+}
+
+/// multiply-xor hasher for the memo keys (SipHash was a measurable share of a lookup)
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl FastHasher {
+    #[inline]
+    fn mix(&mut self, v: u64) {
+        self.0 = (self.0 ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+        x ^= x >> 33;
+        x
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.mix(b as u64);
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, v: u8) {
+        self.mix(v as u64);
+    }
+    #[inline]
+    fn write_u16(&mut self, v: u16) {
+        self.mix(v as u64);
+    }
+    #[inline]
+    fn write_u32(&mut self, v: u32) {
+        self.mix(v as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        self.mix(v);
+    }
+    #[inline]
+    fn write_usize(&mut self, v: usize) {
+        self.mix(v as u64);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Node {
+    st: BState,
+    score: f32,
+    from: u32,
+    bits: u64,
+    fail: u8,
+}
+
+pub struct PlanOut {
+    /// modulator input bits of every frame (DC bits included, as planned)
+    pub frames: Vec<[u8; FRAME_IN_BITS]>,
+    pub score: f32,
+    pub end: BState,
+    /// boundary state after the last DC word of every frame
+    pub frame_ends: Vec<BState>,
+    /// number of DC decisions that are not robust under every drive variant
+    pub nonrobust: u32,
+    pub fail_or: u8,
+}
+
+const SHARDS: usize = 256;
+type MemoMap = HashMap<MemoKey, Arc<Vec<Trans>>, BuildHasherDefault<FastHasher>>;
+type Shard = RwLock<MemoMap>;
+
+/// Process-wide memo of block transfer functions, shared by all planner threads.
+/// (All planners of one run use the same lock parameters.)
+fn shared_memo() -> &'static Vec<Shard> {
+    static M: OnceLock<Vec<Shard>> = OnceLock::new();
+    M.get_or_init(|| (0..SHARDS).map(|_| RwLock::new(MemoMap::default())).collect())
+}
+
+/// Shard by the block identity only, so that every start state of one block uses
+/// the same lock (one read guard per block instead of one per boundary state).
+#[inline]
+fn shard_of_block(dbin: i32, phi: u16, kind: u8, sig: i8) -> usize {
+    let mut x = (dbin as u32 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= ((phi as u64) << 32) | ((kind as u64) << 8) | (sig as u8 as u64);
+    x = (x ^ (x >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    ((x ^ (x >> 32)) as usize) & (SHARDS - 1)
+}
+
+pub fn shared_memo_len() -> usize {
+    shared_memo().iter().map(|s| s.read().unwrap().len()).sum()
+}
+
+pub struct Planner {
+    pub lp: LockParams,
+    /// use the process-wide memo instead of a private one
+    pub shared: bool,
+    /// parameters used for the first `direct_first` blocks of a plan (bridge after garbage)
+    pub wide: Option<LockParams>,
+    solver: BlockSolver,
+    memo: MemoMap,
+    merge: MergeTable,
+    /// kept boundary nodes of the current plan, one flat arena (a Vec per block made
+    /// ~12 000 allocations and tens of MB of slack capacity per cluster)
+    arena: Vec<Node>,
+    layer_at: Vec<u32>,
+    cand: Vec<Node>,
+    next: Vec<Node>,
+    pathbuf: PathInfo,
+    pub memo_hits: u64,
+    pub memo_miss: u64,
+    pub direct: u64,
+}
+
+/// Small open-addressing map from packed boundary state to an index in the next layer.
+/// (std HashMap with SipHash was ~13 % of the run: ~1.2 M lookups per cluster.)
+/// Sized well above the largest boundary set seen (a few hundred); the table
+/// lives in L1 at this size.
+const MERGE_SLOTS: usize = 1024;
+
+struct MergeTable {
+    /// (generation << 32) | packed state
+    entries: Box<[u64]>,
+    vals: Box<[u32]>,
+    cur: u32,
+}
+
+impl MergeTable {
+    fn new() -> MergeTable {
+        MergeTable {
+            entries: vec![0u64; MERGE_SLOTS].into_boxed_slice(),
+            vals: vec![0u32; MERGE_SLOTS].into_boxed_slice(),
+            cur: 0,
+        }
+    }
+
+    #[inline]
+    fn begin(&mut self) {
+        self.cur = self.cur.wrapping_add(1);
+        if self.cur == 0 {
+            self.entries.fill(0);
+            self.cur = 1;
+        }
+    }
+
+    /// Returns (index in `next`, is_new).  A new key is assigned `next_len`.
+    #[inline]
+    fn slot(&mut self, key: u32, next_len: usize) -> (usize, bool) {
+        let mut i = (key.wrapping_mul(0x9E37_79B1) >> 20) as usize & (MERGE_SLOTS - 1);
+        let tag = (self.cur as u64) << 32;
+        let mut probes = 0usize;
+        loop {
+            let e = self.entries[i];
+            if (e >> 32) as u32 != self.cur {
+                self.entries[i] = tag | key as u64;
+                self.vals[i] = next_len as u32;
+                return (next_len, true);
+            }
+            if e as u32 == key {
+                return (self.vals[i] as usize, false);
+            }
+            i = (i + 1) & (MERGE_SLOTS - 1);
+            probes += 1;
+            assert!(probes < MERGE_SLOTS, "merge table overflow (boundary set too wide)");
+        }
+    }
+}
+
+const DELTA_BIN: f64 = 5e-4;
+
+/// (dbin, dq) pair used as the memo key / reconstructed phase advance of a frame.
+pub fn phase_bin(dphase: f64) -> (i32, f64) {
+    let dbin = (dphase.ln() / DELTA_BIN).round() as i32;
+    (dbin, (dbin as f64 * DELTA_BIN).exp())
+}
+
+/// stream bit range [b0, b1) of block j and its first channel bit inside the frame
+#[inline]
+fn block_range(j: usize) -> (usize, usize, usize) {
+    if j == 0 {
+        (0, 26, 0)
+    } else {
+        let b0 = 26 + 46 * (j - 1);
+        (b0, b0 + 46, SYNC_CBS + b0 * 3 / 2)
+    }
+}
+
+impl Planner {
+    pub fn new(lp: LockParams) -> Planner {
+        Planner {
+            lp,
+            shared: false,
+            wide: None,
+            solver: BlockSolver::new(),
+            memo: MemoMap::default(),
+            merge: MergeTable::new(),
+            arena: Vec::with_capacity(1 << 15),
+            layer_at: Vec::with_capacity(1 << 13),
+            cand: Vec::with_capacity(4096),
+            next: Vec::with_capacity(512),
+            pathbuf: PathInfo::new(),
+            memo_hits: 0,
+            memo_miss: 0,
+            direct: 0,
+        }
+    }
+
+    pub fn memo_len(&self) -> usize {
+        self.memo.len()
+    }
+
+    /// Solve one block from a single start state, verify every transition
+    /// against all drive variants and repair when possible.
+    fn transfer(
+        &mut self,
+        lp: &LockParams,
+        c: &[f32],
+        sync: Option<[u8; SYNC_CBS]>,
+        fixed: &[u8],
+        sig: i32,
+        start: BState,
+        end_req: Option<BState>,
+        end_level: Option<i32>,
+    ) -> Vec<Trans> {
+        let _tt = prof::timer(&prof::T_TRANSFER);
+        count(&prof::N_TRANSFER);
+        let lp = lp.clone();
+        let m2_in = if start.m2 == NO_M2 { None } else { Some(start.m2 as i32) };
+        let spec = BlockSpec {
+            c,
+            sync,
+            fixed,
+            sig,
+            gm: lp.g_m,
+            gs: lp.g_s,
+            rds_max: lp.rds_max,
+            cap: None,
+            m2_in,
+            emargin: lp.emargin,
+            end_req,
+            end_level,
+            beam: lp.beam_in,
+        };
+        {
+            let _tsc = prof::timer(&prof::T_SCALL_XFER);
+            count(&prof::N_SCALL_XFER);
+            self.solver.solve(&spec, &[(start, 0.0)]);
+        }
+        let mut out: Vec<Trans> = Vec::with_capacity(self.solver.ends.len());
+        let mut best = f32::NEG_INFINITY;
+        for e in &self.solver.ends {
+            best = best.max(e.score);
+        }
+        let mut todo: Vec<(BState, f32)> = Vec::new();
+        for (k, e) in self.solver.ends.iter().enumerate() {
+            if e.score < best - 2.0 * lp.beam {
+                continue;
+            }
+            let _tp = prof::timer(&prof::T_PATH);
+            count(&prof::N_PATH);
+            self.solver.path_into(k, &mut self.pathbuf);
+            let p = &self.pathbuf;
+            let fail = match m2_in {
+                Some(m2) => fail_mask(m2, &p),
+                None => 0,
+            };
+            if fail != 0 && lp.repair {
+                todo.push((e.st, e.score));
+            }
+            out.push(Trans { end: e.st, score: e.score, bits: p.bits, fail });
+        }
+        // repair: forbid RDS beyond the incoming mirror point (sufficient for every criterion)
+        if let Some(m2) = m2_in {
+            for (st, _sc) in todo {
+                let side = if m2 > 0 { 1 } else { -1 };
+                let mut fixed_ok = false;
+                for extra in [1, 0] {
+                    let spec = BlockSpec {
+                        c,
+                        sync,
+                        fixed,
+                        sig,
+                        gm: lp.g_m,
+                        gs: lp.g_s,
+                        rds_max: lp.rds_max,
+                        cap: Some((side, m2.abs() / 2 + extra)),
+                        m2_in,
+                        emargin: lp.emargin,
+                        end_req: Some(st),
+                        end_level,
+                        beam: 0.0,
+                    };
+                    self.solver.solve(&spec, &[(start, 0.0)]);
+                    if self.solver.ends.is_empty() {
+                        continue;
+                    }
+                    let p = self.solver.path(0);
+                    let fail = fail_mask(m2, &p);
+                    if fail == 0 {
+                        let sc = self.solver.ends[0].score;
+                        for t in out.iter_mut() {
+                            if t.end == st {
+                                *t = Trans { end: st, score: sc, bits: p.bits, fail: 0 };
+                            }
+                        }
+                        fixed_ok = true;
+                        break;
+                    }
+                }
+                let _ = fixed_ok;
+            }
+        }
+        for t in out.iter_mut() {
+            if t.fail != 0 {
+                t.score -= lp.penalty;
+            }
+        }
+        let best = out.iter().fold(f32::NEG_INFINITY, |b, t| b.max(t.score));
+        out.retain(|t| t.score >= best - lp.beam);
+        if out.len() > lp.tkeep {
+            out.sort_unstable_by(|x, y| y.score.partial_cmp(&x.score).unwrap());
+            out.truncate(lp.tkeep);
+        }
+        out.shrink_to_fit();
+        out
+    }
+
+    /// Plan `jobs.len()` consecutive frames starting from `start`.
+    /// `direct_first`: number of leading blocks solved directly with all boundary states at
+    /// once and with the `wide` parameters (bridge after uncontrolled data).
+    /// `free_first_sign`: let the first block end with either sign of the mirror point and
+    /// solve the second block per start state with the exact test (bridge fallback).
+    pub fn plan(
+        &mut self,
+        jobs: &[FrameJob],
+        start: BState,
+        end_req: Option<BState>,
+        direct_first: usize,
+        free_first_sign: bool,
+    ) -> Option<PlanOut> {
+        self.plan_range(jobs, start, end_req, direct_first, free_first_sign, 0, jobs.len() * DC_PER_FRAME)
+    }
+
+    /// Like `plan`, but only for DC blocks [bfirst, bend) (absolute block index = 28*frame + j).
+    /// Bits of blocks outside the range are left zero.
+    pub fn plan_range(
+        &mut self,
+        jobs: &[FrameJob],
+        start: BState,
+        end_req: Option<BState>,
+        direct_first: usize,
+        free_first_sign: bool,
+        bfirst: usize,
+        bend: usize,
+    ) -> Option<PlanOut> {
+        let _tp = prof::timer(&prof::T_PLAN);
+        let lp_std = self.lp.clone();
+        let lp_wide = self.wide.clone().unwrap_or_else(|| lp_std.clone());
+        let nb = bend;
+        let mut arena = std::mem::take(&mut self.arena);
+        let mut layer_at = std::mem::take(&mut self.layer_at);
+        let mut cand = std::mem::take(&mut self.cand);
+        let mut next = std::mem::take(&mut self.next);
+        arena.clear();
+        layer_at.clear();
+        cand.clear();
+        next.clear();
+        layer_at.push(0u32);
+        arena.push(Node { st: start, score: 0.0, from: 0, bits: 0, fail: 0 });
+        let mut cbuf = [0f32; BLOCK_CBS];
+        let two_pi = std::f64::consts::TAU;
+        for b in bfirst..nb {
+            let (f, j) = (b / DC_PER_FRAME, b % DC_PER_FRAME);
+            let lp = if b - bfirst < direct_first { &lp_wide } else { &lp_std };
+            let job = &jobs[f];
+            let (b0, b1, _cb0) = block_range(j);
+            let bt = &job.blocks[j];
+            let sig = if j % 2 == 0 { lp.sigma0 } else { -lp.sigma0 };
+            let last = b == nb - 1;
+            let ereq = if last { end_req } else { None };
+            let end_level = if j == DC_PER_FRAME - 1 { Some(-sig) } else { None };
+            // fixed bits (BIS)
+            let mut fixed = [2u8; 46];
+            let mut bis_nonzero = false;
+            let mut bis_here = false;
+            for (e, &bp) in BIS_BYTE_POS.iter().enumerate() {
+                for k in 0..8 {
+                    let s = stream_of_data(bp * 8 + k);
+                    if s >= b0 && s < b1 {
+                        fixed[s - b0] = (job.bis[e] >> (7 - k)) & 1;
+                        bis_here = true;
+                        bis_nonzero |= job.bis[e] != 0;
+                    }
+                }
+            }
+            let fixed = &fixed[..b1 - b0];
+            let sync = if j == 0 { Some(sync_bits(job.frame_no, false)) } else { None };
+            let phase_b = bt.phase_b;
+            let memoizable =
+                b - bfirst >= direct_first && !bis_nonzero && !last && !(free_first_sign && b - bfirst == 1);
+            cand.clear();
+            let cur = &arena[layer_at[b - bfirst] as usize..];
+            self.merge.begin();
+            next.clear();
+            let mut best = f32::NEG_INFINITY;
+            // Merge a candidate into `next` while it is produced (the memo path used to
+            // push ~800k Nodes per cluster and merge them in a second pass).
+            macro_rules! offer {
+                ($st:expr, $sc:expr, $from:expr, $bits:expr, $fail:expr) => {{
+                    let st: BState = $st;
+                    let sc: f32 = $sc;
+                    let wanted = match &ereq {
+                        Some(req) => st == *req,
+                        None => true,
+                    };
+                    if wanted {
+                        let (i, new) = self.merge.slot(st.pack(), next.len());
+                        let node = Node { st, score: sc, from: $from, bits: $bits, fail: $fail };
+                        if new {
+                            next.push(node);
+                        } else if sc > next[i].score {
+                            next[i] = node;
+                        }
+                        if sc > best {
+                            best = sc;
+                        }
+                    }
+                }};
+            }
+            if memoizable {
+                let dbin = bt.dbin;
+                let dq = bt.dq;
+                let nphi = lp.phi_bins as f64;
+                let phi = ((phase_b.rem_euclid(1.0) * nphi).round() as u32 % lp.phi_bins) as u16;
+                let kind: u8 = if j == 0 {
+                    1 + SYNC_ORDER[job.frame_no % FRAMES_PER_AU]
+                } else if bis_here {
+                    8 + (j / 7) as u8
+                } else if j == DC_PER_FRAME - 1 {
+                    12
+                } else {
+                    0
+                };
+                let mut have_c = false;
+                let sh_idx = shard_of_block(dbin, phi, kind, sig as i8);
+                let mut idx = 0usize;
+                if self.shared {
+                    // all starts of one block live in the same shard: one read guard per block
+                    let sh = &shared_memo()[sh_idx];
+                    let mut g = sh.read().unwrap();
+                    while idx < cur.len() {
+                        let n = cur[idx];
+                        let key = MemoKey { dbin, phi, kind, sig: sig as i8, start: n.st.pack() };
+                        let hit = if let Some(t) = g.get(&key) {
+                            count(&prof::N_MEMO_HIT);
+                            self.memo_hits += 1;
+                            for x in t.iter() {
+                                offer!(x.end, n.score + x.score, idx as u32, x.bits, x.fail);
+                            }
+                            true
+                        } else {
+                            false
+                        };
+                        if hit {
+                            idx += 1;
+                            continue;
+                        }
+                        count(&prof::N_MEMO_MISS);
+                        if !have_c {
+                            for k in 0..BLOCK_CBS {
+                                cbuf[k] = (two_pi * (phi as f64 / nphi + dq * k as f64)).cos() as f32;
+                            }
+                            have_c = true;
+                        }
+                        drop(g);
+                        let t = Arc::new(self.transfer(lp, &cbuf, sync, fixed, sig, n.st, None, end_level));
+                        sh.write().unwrap().insert(key, t.clone());
+                        self.memo_miss += 1;
+                        for x in t.iter() {
+                            offer!(x.end, n.score + x.score, idx as u32, x.bits, x.fail);
+                        }
+                        idx += 1;
+                        g = sh.read().unwrap();
+                    }
+                } else {
+                    while idx < cur.len() {
+                        let n = cur[idx];
+                        let key = MemoKey { dbin, phi, kind, sig: sig as i8, start: n.st.pack() };
+                        if let Some(t) = self.memo.get(&key) {
+                            count(&prof::N_MEMO_HIT);
+                            self.memo_hits += 1;
+                            for x in t.iter() {
+                                offer!(x.end, n.score + x.score, idx as u32, x.bits, x.fail);
+                            }
+                            idx += 1;
+                            continue;
+                        }
+                        count(&prof::N_MEMO_MISS);
+                        if !have_c {
+                            for k in 0..BLOCK_CBS {
+                                cbuf[k] = (two_pi * (phi as f64 / nphi + dq * k as f64)).cos() as f32;
+                            }
+                            have_c = true;
+                        }
+                        let t = Arc::new(self.transfer(lp, &cbuf, sync, fixed, sig, n.st, None, end_level));
+                        self.memo.insert(key, t.clone());
+                        self.memo_miss += 1;
+                        for x in t.iter() {
+                            offer!(x.end, n.score + x.score, idx as u32, x.bits, x.fail);
+                        }
+                        idx += 1;
+                    }
+                }
+            } else {
+                count(&prof::N_DIRECT);
+                self.direct += 1;
+                for k in 0..BLOCK_CBS {
+                    cbuf[k] = (two_pi * (phase_b + bt.dphase * k as f64)).cos() as f32;
+                }
+                if free_first_sign && b - bfirst <= 1 {
+                    // fallback after uncontrolled data: block 0 may end with either sign of
+                    // the mirror point; block 1 is then solved per start state with the exact
+                    // "planned branch wins" test (covers the same-sign approach step).
+                    if b == bfirst {
+                        for sg in [sig, -sig] {
+                            let starts: Vec<(BState, f32)> = cur.iter().map(|n| (n.st, n.score)).collect();
+                            let spec = BlockSpec {
+                                c: &cbuf,
+                                sync,
+                                fixed,
+                                sig: sg,
+                                gm: lp.g_m,
+                                gs: lp.g_s,
+                                rds_max: lp.rds_max,
+                                cap: None,
+                                m2_in: None,
+                                emargin: lp.emargin,
+                                end_req: ereq,
+                                end_level,
+                                beam: lp.beam_in,
+                            };
+                            self.solver.solve(&spec, &starts);
+                            for k in 0..self.solver.ends.len() {
+                                let e = self.solver.ends[k];
+                                let p = self.solver.path(k);
+                                cand.push(Node {
+                                    st: e.st,
+                                    score: e.score,
+                                    from: p.start as u32,
+                                    bits: p.bits,
+                                    fail: 0,
+                                });
+                            }
+                        }
+                    } else {
+                        for (idx, n) in cur.iter().enumerate() {
+                            let t = self.transfer(lp, &cbuf, sync, fixed, sig, n.st, ereq, end_level);
+                            for tr in &t {
+                                cand.push(Node {
+                                    st: tr.end,
+                                    score: n.score + tr.score,
+                                    from: idx as u32,
+                                    bits: tr.bits,
+                                    fail: tr.fail,
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    let starts: Vec<(BState, f32)> = cur.iter().map(|n| (n.st, n.score)).collect();
+                    let spec = BlockSpec {
+                        c: &cbuf,
+                        sync,
+                        fixed,
+                        sig,
+                        gm: lp.g_m,
+                        gs: lp.g_s,
+                        rds_max: lp.rds_max,
+                        cap: None,
+                        m2_in: None,
+                        emargin: lp.emargin,
+                        end_req: ereq,
+                        end_level,
+                        beam: lp.beam_in,
+                    };
+                    {
+                        let _tsc = prof::timer(&prof::T_SCALL_DIRECT);
+                        count(&prof::N_SCALL_DIRECT);
+                        self.solver.solve(&spec, &starts);
+                    }
+                    let mut best = f32::NEG_INFINITY;
+                    for e in &self.solver.ends {
+                        best = best.max(e.score);
+                    }
+                    let mut repairs: Vec<(usize, BState)> = Vec::new();
+                    {
+                        let _td = prof::timer(&prof::T_DEND);
+                        prof::add(&prof::N_DEND, self.solver.ends.len() as u64);
+                        for k in 0..self.solver.ends.len() {
+                            let e = self.solver.ends[k];
+                            if e.score < best - lp.beam - lp.penalty {
+                                continue;
+                            }
+                            count(&prof::N_DEND_PASS);
+                            self.solver.path_into(k, &mut self.pathbuf);
+                            let p = &self.pathbuf;
+                            let sst = cur[p.start].st;
+                            let fail = if sst.m2 == NO_M2 { 0 } else { fail_mask(sst.m2 as i32, p) };
+                            if fail != 0 && lp.repair {
+                                count(&prof::N_REPAIR);
+                                repairs.push((cand.len(), e.st));
+                            }
+                            cand.push(Node { st: e.st, score: e.score, from: p.start as u32, bits: p.bits, fail });
+                        }
+                    }
+                    {
+                        let _tr = prof::timer(&prof::T_DREP);
+                        for (ci, est) in repairs {
+                        let n0 = cur[cand[ci].from as usize];
+                        let m2 = n0.st.m2 as i32;
+                        let side = if m2 > 0 { 1 } else { -1 };
+                        for extra in [1, 0] {
+                            let spec = BlockSpec {
+                                c: &cbuf,
+                                sync,
+                                fixed,
+                                sig,
+                                gm: lp.g_m,
+                                gs: lp.g_s,
+                                rds_max: lp.rds_max,
+                                cap: Some((side, m2.abs() / 2 + extra)),
+                                m2_in: Some(m2),
+                                emargin: lp.emargin,
+                                end_req: Some(est),
+                                end_level,
+                                beam: 0.0,
+                            };
+                            self.solver.solve(&spec, &[(n0.st, n0.score)]);
+                            if self.solver.ends.is_empty() {
+                                continue;
+                            }
+                            self.solver.path_into(0, &mut self.pathbuf);
+                            let p = &self.pathbuf;
+                            if fail_mask(m2, p) == 0 {
+                                cand[ci] = Node {
+                                    st: est,
+                                    score: self.solver.ends[0].score,
+                                    from: cand[ci].from,
+                                    bits: p.bits,
+                                    fail: 0,
+                                };
+                                break;
+                            }
+                        }
+                        if cand[ci].fail != 0 {
+                            cand[ci].score -= lp.penalty;
+                        }
+                    }
+                    }
+                }
+            }
+            if !memoizable {
+                // the direct branch builds `cand` first (repairs index into it)
+                let _tm = prof::timer(&prof::T_MERGE);
+                for n in &cand {
+                    if let Some(req) = &ereq {
+                        if n.st != *req {
+                            continue;
+                        }
+                    }
+                    let (i, new) = self.merge.slot(n.st.pack(), next.len());
+                    if new {
+                        next.push(*n);
+                    } else if n.score > next[i].score {
+                        next[i] = *n;
+                    }
+                    best = best.max(n.score);
+                }
+            }
+            if next.is_empty() {
+                return None;
+            }
+            next.retain(|n| n.score >= best - lp.beam);
+            prof::max(&prof::N_MAXNEXT, next.len() as u64);
+            if next.len() > lp.keep {
+                next.sort_unstable_by(|x, y| y.score.partial_cmp(&x.score).unwrap());
+                next.truncate(lp.keep);
+            }
+            layer_at.push(arena.len() as u32);
+            arena.extend_from_slice(&next);
+        }
+        // ---- traceback ----
+        let _tt = prof::timer(&prof::T_TRACE);
+        let lastb = &arena[layer_at[nb - bfirst] as usize..];
+        let (mut idx, _) = lastb.iter().enumerate().max_by(|x, y| x.1.score.partial_cmp(&y.1.score).unwrap())?;
+        let end = lastb[idx].st;
+        let score = lastb[idx].score;
+        let mut frames = vec![[0u8; FRAME_IN_BITS]; jobs.len()];
+        let mut frame_ends = vec![end; jobs.len()];
+        let mut nonrobust = 0;
+        let mut fail_or = 0u8;
+        for b in (bfirst..nb).rev() {
+            let n = arena[layer_at[b + 1 - bfirst] as usize + idx];
+            let (f, j) = (b / DC_PER_FRAME, b % DC_PER_FRAME);
+            if j == DC_PER_FRAME - 1 {
+                frame_ends[f] = n.st;
+            }
+            let (b0, b1, _) = block_range(j);
+            let nbits = b1 - b0;
+            for k in 0..nbits {
+                frames[f][b0 + k] = ((n.bits >> (nbits - 1 - k)) & 1) as u8;
+            }
+            if n.fail != 0 {
+                nonrobust += 1;
+                fail_or |= n.fail;
+            }
+            idx = n.from as usize;
+        }
+        self.arena = arena;
+        self.layer_at = layer_at;
+        self.cand = cand;
+        self.next = next;
+        Some(PlanOut { frames, score, end, frame_ends, nonrobust, fail_or })
+    }
+}

@@ -1,0 +1,25 @@
+# Local environment and build products
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.ruff_cache/
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+core/target/
+
+# Generated user-data images, previews, calibration cache, temporary scratch (can be tens of GB)
+out/
+
+# Bulk reference downloads (patent pages, white-paper PDFs); re-fetch with tools/fetch_refs.py
+refs/cache/
+
+# CUDA build products (sources are cuda/*.cu, cuda/*.h, cuda/*.md)
+cuda/build/
+*.dll
+*.so
+*.dylib
+*.exp
+*.lib

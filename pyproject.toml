@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rayink"
+version = "0.1.0"
+description = "Paint full-color diffraction artwork onto standard Blu-ray discs using ordinary user data."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "pillow>=9.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "ruff>=0.4",
+    "pytest>=8.0",
+]
+
+[project.scripts]
+rayink = "rayink.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["rayink*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
