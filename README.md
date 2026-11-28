@@ -65,11 +65,15 @@ Or on Linux/macOS with `make`:
 make venv build
 ```
 
-### 2. Generate a Disc Image
+### 2. Preview & Generate a Disc Image
 
 ```bash
 # Inspect / calibrate the default palette
 rayink palette
+
+# Fast pre-generation preview: framing, predicted colors, gamut clipping, viewing-angle dispersion & dark arcs
+rayink preview --image pic.png --out out/preview.png --media bd-re \
+    --inner-outer 24.6025323062103,58.246001370414724,12219392
 
 # Generate a full-disc BD-R image (unformatted, no spare area, LBA 0 = PSN 0x100000)
 rayink generate --image pic.png --out out/art.img
@@ -97,6 +101,7 @@ Burn `out/art.img` **raw starting at LBA 0** (no filesystem) with the exact `LBA
 
 | Command | Purpose |
 |---|---|
+| `rayink preview` | Fast pre-generation preview of disc layout, palette/gamut prediction, dark-arc guides, and viewing-angle dispersion |
 | `rayink generate` | Render an image (`--image`) or built-in test card (`--testcard` / `--radial-testcard`) to a raw user-data `.img` |
 | `rayink verify` | Independently re-encode the generated `.img`, check 16 drive variants, and output simulated burn previews |
 | `rayink palette` | Calibrate and print the diffraction palette (amplitudes, gamut coverage, contrast) |

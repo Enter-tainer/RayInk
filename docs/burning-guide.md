@@ -64,7 +64,19 @@ rayink twist --media bd-re \
 
 `rayink twist` prints the updated `--inner-outer ...` string to use for your artwork. Pass `--fit-linear` if you have ≥ 4 rings and want to fit the linear pitch coefficient as well.
 
-### Step 3: Generate and Burn Your Artwork
+### Step 3: Preview, Generate, and Burn Your Artwork
+
+Before running a multi-minute full-disc generation, inspect layout framing, out-of-gamut clipping, integer-cluster dark arcs, and viewing-angle dispersion in seconds:
+
+```bash
+rayink preview --image my_art.png --out out/preview.png \
+    --media bd-re \
+    --inner-outer <calibrated_preset>
+```
+
+Add `--fast-palette` if you have not built or cached the calibrated palette yet, `--view-deg <deg>` to rotate the simulated viewing direction, or `--profile <profile.json>` to preview with a measured camera profile.
+
+Once satisfied, generate the disc image:
 
 ```bash
 rayink generate --image my_art.png --out out/art.img \

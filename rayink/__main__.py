@@ -1,6 +1,7 @@
 """RayInk command line.
 
   rayink palette  [--K 0.60] [--save palette.json]
+  rayink preview  --image pic.png --out preview.png [disc / view options]
   rayink generate --image pic.png --out art.img [disc / view options]
   rayink generate --testcard      --out card.img --r-out 27
   rayink card     --media bd-re --out card.img [--kind default|red]
@@ -14,7 +15,7 @@ import os
 import sys
 import numpy as np
 from PIL import Image
-from . import art, geometry, optics, runner
+from . import art, geometry, optics, preview, profile, runner
 from .ref.bdconst import *
 
 STRATS = [(c, p, t) for t in (0, 1) for p in (0, 1) for c in ("end", "pre", "peak", "sumsq")]
@@ -128,7 +129,151 @@ def cmd_palette(a):
     print("viewing factor K = %.3f   (e.g. light at %.1f deg from the normal, viewed along the normal)" % (a.K, np.degrees(np.arcsin(min(1, a.K)))))
     print_palette(cal, mixer, a.K)
     if a.save:
-        json.dump(cal, open(a.save, "w"), indent=1)
+        with open(a.save, "w", encoding="utf-8") as f:
+            json.dump(cal, f, indent=1)
+
+
+def _load_preview_palette(a, geo):
+    wl = tuple(float(x) for x in a.wavelengths.split(","))
+    palette = art.patterns_for(a.K, wl, a.dark_period, a.cb)
+    phase = phase_model(a)
+    if a.profile:
+        P, prof = profile.load_profile(a.profile)
+        light = prof.get("light", a.light)
+        mixer = optics.Mixer(P[:3], dark_xyz=P[3], light=light)
+        K_eff = float(prof.get("K", a.K))
+        cal = None
+        return palette, phase, cal, mixer, light, K_eff, "profile"
+    if a.fast_palette:
+        cal = preview.fast_calibrate_palette(palette, a.K, geo["cb_nm"], a.light, phase=phase)
+        mixer = art.mixer_from_calibration(cal, a.light)
+        return palette, phase, cal, mixer, a.light, a.K, "fast-analytic"
+    _geo, palette, _lock, _strategy, cal, mixer = setup(a)
+    return palette, phase, cal, mixer, a.light, a.K, "calibrated"
+
+
+def _save_preview_png(path, rgb):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    art.save_png(path, rgb)
+
+
+def cmd_preview(a):
+    geo, lba0, user = disc_setup(a)
+    palette, phase, cal, mixer, light, K_eff, pal_kind = _load_preview_palette(a, geo)
+
+    source_kind = "image" if a.image else ("testcard" if a.testcard else "radial-testcard")
+    img = None
+    img_size = None
+    if a.image:
+        Image.MAX_IMAGE_PIXELS = None
+        img = Image.open(a.image)
+        img_size = img.size
+
+    info = preview.plan_layout(
+        geo, lba0, user,
+        r_in=a.r_in, r_out=a.r_out, clusters=a.clusters, media=a.media,
+        color_blocks=a.color_blocks, cell_um=a.cell_um, nt=a.nt,
+        stripe_tracks=a.stripe_tracks, img_size=img_size, r_fit=a.fit_radius,
+        source_kind=source_kind,
+    )
+
+    if source_kind == "image":
+        target_rgb, active, covered = preview.sample_disc_cartesian(
+            img, a.size, info["r_in_mm"], info["r_out_mm"],
+            r_fit=info["r_fit_mm"], mirror=a.mirror, rotate_turns=a.rotate,
+            cell_um=a.cell_um, view_mm=a.view_mm,
+        )
+    else:
+        target_rgb, active, covered = preview.sample_disc_testcard(
+            source_kind, a.size, info["r_in_mm"], info["r_out_mm"], view_mm=a.view_mm,
+        )
+
+    res = preview.evaluate_disc(
+        target_rgb, active, covered, mixer, palette, K_eff, geo["cb_nm"],
+        light=light, phase=phase, view_deg=a.view_deg, view_mm=a.view_mm,
+    )
+
+    cov, _ = mixer.gamut_coverage()
+    w_white = mixer.fractions(np.array([1.0, 1.0, 1.0]))
+    white_y = float((w_white[:3] @ mixer.P + w_white[3] * mixer.dark)[1])
+    contrast = white_y / max(float(mixer.dark[1]), 1e-18)
+
+    show_overlay = a.overlay
+    target_panel = preview.draw_overlays(res["target"], info, view_mm=a.view_mm) if (show_overlay is not False) else res["target"]
+    predict_panel = preview.draw_overlays(res["predict"], info, view_mm=a.view_mm) if show_overlay is True else res["predict"]
+    gamut_panel = preview.draw_overlays(res["gamut"], info, view_mm=a.view_mm) if show_overlay is True else res["gamut"]
+    view_panel = preview.draw_overlays(res["view"], info, view_mm=a.view_mm) if show_overlay is True else res["view"]
+
+    panels = {
+        "target": target_panel,
+        "predict": predict_panel,
+        "gamut": gamut_panel,
+        "view": view_panel,
+    }
+    if a.mode == "sheet":
+        sub = (
+            "%s  r=%.2f..%.2f mm  %d clusters (%.2f GiB, ~%.0f min @16t)  gamut %.1f%%  contrast %.1f:1  OOG %.1f%%"
+            % (a.media.upper(), info["r_in_mm"], info["r_out_mm"], info["clusters"], info["gib"],
+               info["est_minutes_16t"], 100.0 * cov, contrast, res["stats"]["out_of_gamut_pct"])
+        )
+        out_img = preview.make_contact_sheet(
+            [target_panel, predict_panel, view_panel, gamut_panel],
+            [
+                "Target + Physical Guides",
+                "Palette Prediction (%s)" % pal_kind,
+                "Viewing Angle (%.0f deg, K=%.2f)" % (a.view_deg, K_eff),
+                "Gamut Clipping (intensity ~ sRGB delta) & Uncovered",
+            ],
+            subtitle=sub,
+        )
+    else:
+        out_img = panels[a.mode]
+
+    _save_preview_png(a.out, out_img)
+    saved = [a.out]
+    if a.save_all:
+        stem, ext = os.path.splitext(a.out)
+        ext = ext or ".png"
+        for key, arr in panels.items():
+            p_out = "%s.%s%s" % (stem, key, ext)
+            _save_preview_png(p_out, arr)
+            saved.append(p_out)
+
+    report = dict(
+        layout=info,
+        palette_mode=pal_kind,
+        K=K_eff,
+        light=light,
+        gamut_coverage=float(cov),
+        white_dark_contrast=float(contrast),
+        stats=res["stats"],
+        outputs=saved,
+    )
+    if a.report:
+        os.makedirs(os.path.dirname(a.report) or ".", exist_ok=True)
+        with open(a.report, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=1)
+
+    print("== preview (%s, %s palette, K=%.3f, %s) ==" % (a.media, pal_kind, K_eff, light))
+    print("disc geometry  : r0=%.4f mm, LBA 0 (PSN 0x%06X) at %.4f mm, user end %.4f mm" % (
+        info["r0_mm"], info["lba0_psn"], info["r_first_mm"], info["r_last_mm"]))
+    print("active burn    : r=%.3f .. %.3f mm, %d clusters (%.2f GiB), written to %.3f mm (~%.1f min on 16 threads)" % (
+        info["r_in_mm"], info["r_out_mm"], info["clusters"], info["gib"], info["r_written_mm"], info["est_minutes_16t"]))
+    if info["dark_arcs"]:
+        arcs_str = ", ".join("%dc: %.2f mm" % (x["k"], x["r_mm"]) for x in info["dark_arcs"])
+        print("parity dark arcs: %s" % arcs_str)
+    if source_kind == "image":
+        print("cartesian map  : %dx%d -> %dx%d (%.1f um/px, %.1f MiB), r_fit=%.2f mm, dither_cells=%d, color_blocks=%d" % (
+            *info["src_size"], *info["map_size"], info["eff_um"], info["map_mib"],
+            info["r_fit_mm"], info["dither_cells"], info["color_blocks"]))
+    print("palette / color: gamut %.1f%% sRGB, contrast %.1f:1, mean/p95 sRGB err %.3f / %.3f" % (
+        100.0 * cov, contrast, res["stats"]["mean_abs_err_srgb"], res["stats"]["p95_abs_err_srgb"]))
+    print("coverage / OOG : uncovered %.2f%%, out-of-gamut %.2f%% (max clip %.3f), mean area R %.3f G %.3f B %.3f K %.3f" % (
+        res["stats"]["uncovered_pct"], res["stats"]["out_of_gamut_pct"], res["stats"]["max_gamut_clip_srgb"],
+        *res["stats"]["mean_area_fractions"]))
+    for w in info["warnings"]:
+        print("WARNING: %s" % w)
+    print("saved: %s" % ", ".join(saved))
 
 
 def cmd_generate(a):
@@ -385,6 +530,34 @@ def cmd_verify(a):
     json.dump(st, open(job["out"] + ".verify.json", "w"), indent=1)
 
 
+def add_artwork_args(p):
+    src = p.add_mutually_exclusive_group(required=True)
+    src.add_argument("--image")
+    src.add_argument("--testcard", action="store_true", help="built-in test card (colour bands, hue wheel, grey wedge, saturation ramps)")
+    src.add_argument("--radial-testcard", action="store_true",
+                     help="full-circle ring test card; needs >=25.5 mm radial extent "
+                          "(R/G/B 1 mm each, grey 10 mm, colour 10 mm)")
+    p.add_argument("--out", required=True)
+    p.add_argument("--r-in", type=float, default=0.0, help="inner radius of the picture (mm), default: the radius of LBA 0")
+    p.add_argument("--r-out", type=float, default=0.0, help="outer radius of the picture (mm), default: the end of the user area")
+    p.add_argument("--fit-radius", type=float, default=None, help="disc radius that touches the image border")
+    p.add_argument("--mirror", action="store_true")
+    p.add_argument("--rotate", type=float, default=0.0, help="rotate the picture (turns)")
+    p.add_argument("--clusters", type=int, default=0, help="number of clusters to write (default: up to r-out)")
+    p.add_argument("--cell-um", type=float, default=50.0,
+                   help="target pixel size (um): radial grid for test cards, or anti-alias cap for Cartesian image maps (0 = native image resolution)")
+    p.add_argument("--nt", type=int, default=4096, help="angular resolution of the mixture map")
+    p.add_argument("--color-blocks", type=int, default=0,
+                   help="DC blocks (5.14 um each) per colour cell along the track; 0 = whole frame (144 um), "
+                        "4 = ~20.6 um (aligned with default --block-group 4)")
+    p_adv = p.add_argument_group("advanced / experimental layout options")
+    p_adv.add_argument("--stripe-tracks", type=int, default=0,
+                       help="0 = mix colours track by track (dither, default); n > 0 = contiguous colour stripes inside radial pixels of "
+                            "n tracks (experimental, only useful with --radial aligned)")
+    p_adv.add_argument("--gate-um", type=float, default=0.0,
+                       help="> 0: make brightness by switching blocks of this arc length to the dark pattern (keeps colour stripes wide)")
+
+
 def main(argv=None):
     # The card layout table has non-ASCII column titles.  Output redirected to a file or pipe uses
     # the locale's code page (e.g. on Windows): never let that end an hour-long run with an exception.
@@ -397,33 +570,29 @@ def main(argv=None):
     add_common(p)
     p.add_argument("--save", default=None, help="also write the calibration (JSON) to this file, e.g. for tools/plot_gamut.py")
     p.set_defaults(fn=cmd_palette)
+    pr = sub.add_parser("preview", help="fast pre-generation disc layout diagnostics and visual preview")
+    add_common(pr)
+    add_artwork_args(pr)
+    pr_opts = pr.add_argument_group("preview options")
+    pr_opts.add_argument("--mode", choices=["sheet", "predict", "target", "gamut", "view"], default="sheet",
+                         help="output view: 2x2 contact sheet (default), palette prediction, target framing, gamut clipping, or viewing-angle dispersion")
+    ov = pr_opts.add_mutually_exclusive_group()
+    ov.add_argument("--overlay", dest="overlay", action="store_true", default=None,
+                    help="draw physical disc guides, LBA 0 / end radii, dark arcs, and azimuth ticks on all panels")
+    ov.add_argument("--no-overlay", dest="overlay", action="store_false",
+                    help="disable physical guide overlays")
+    pr_opts.add_argument("--view-deg", type=float, default=0.0, help="viewing azimuth (deg) for the dispersion sector preview")
+    pr_opts.add_argument("--size", type=int, default=1200, help="disc canvas width/height in pixels per panel")
+    pr_opts.add_argument("--view-mm", type=float, default=60.0, help="half width of the rendered disc view (mm)")
+    pr_opts.add_argument("--fast-palette", action="store_true",
+                         help="use fast analytic palette approximation (no Rust calibration needed)")
+    pr_opts.add_argument("--profile", default=None, help="optional measured colour profile JSON from tools/fit_profile.py")
+    pr_opts.add_argument("--save-all", action="store_true", help="also save individual target/predict/view/gamut PNGs next to --out")
+    pr_opts.add_argument("--report", default=None, help="write layout and diagnostic metrics to a JSON file")
+    pr.set_defaults(fn=cmd_preview)
     g = sub.add_parser("generate", help="image or test card -> user data image")
     add_common(g)
-    src = g.add_mutually_exclusive_group(required=True)
-    src.add_argument("--image")
-    src.add_argument("--testcard", action="store_true", help="built-in test card (colour bands, hue wheel, grey wedge, saturation ramps)")
-    src.add_argument("--radial-testcard", action="store_true",
-                     help="full-circle ring test card; needs >=25.5 mm radial extent "
-                          "(R/G/B 1 mm each, grey 10 mm, colour 10 mm)")
-    g.add_argument("--out", required=True)
-    g.add_argument("--r-in", type=float, default=0.0, help="inner radius of the picture (mm), default: the radius of LBA 0")
-    g.add_argument("--r-out", type=float, default=0.0, help="outer radius of the picture (mm), default: the end of the user area")
-    g.add_argument("--fit-radius", type=float, default=None, help="disc radius that touches the image border")
-    g.add_argument("--mirror", action="store_true")
-    g.add_argument("--rotate", type=float, default=0.0, help="rotate the picture (turns)")
-    g.add_argument("--clusters", type=int, default=0, help="number of clusters to write (default: up to r-out)")
-    g.add_argument("--cell-um", type=float, default=50.0,
-                   help="target pixel size (um): radial grid for test cards, or anti-alias cap for Cartesian image maps (0 = native image resolution)")
-    g.add_argument("--nt", type=int, default=4096, help="angular resolution of the mixture map")
-    g.add_argument("--color-blocks", type=int, default=0,
-                   help="DC blocks (5.14 um each) per colour cell along the track; 0 = whole frame (144 um), "
-                        "4 = ~20.6 um (aligned with default --block-group 4)")
-    g_adv = g.add_argument_group("advanced / experimental layout options")
-    g_adv.add_argument("--stripe-tracks", type=int, default=0,
-                       help="0 = mix colours track by track (dither, default); n > 0 = contiguous colour stripes inside radial pixels of "
-                            "n tracks (experimental, only useful with --radial aligned)")
-    g_adv.add_argument("--gate-um", type=float, default=0.0,
-                       help="> 0: make brightness by switching blocks of this arc length to the dark pattern (keeps colour stripes wide)")
+    add_artwork_args(g)
     g.set_defaults(fn=cmd_generate)
     c = sub.add_parser("card", help="ring test card: modes, drive models and index rings side by side")
     add_common(c)

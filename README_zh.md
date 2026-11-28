@@ -61,11 +61,15 @@ pip install -e ".[dev]"
 
 在 Linux/macOS 上也可直接使用 `make venv build`。
 
-### 2. 生成用户数据镜像
+### 2. 预览并生成用户数据镜像
 
 ```bash
 # 查看并校准默认调色板
 rayink palette
+
+# 生成前快速预览：构图裁切、黑位/色域预测、固定视角扇区色散与整数簇暗弧参考线
+rayink preview --image pic.png --out out/preview.png --media bd-re \
+    --inner-outer 24.6025323062103,58.246001370414724,12219392
 
 # 生成 BD-R 整盘镜像（未格式化、无备用区，LBA 0 = PSN 0x100000）
 rayink generate --image pic.png --out out/art.img
@@ -93,6 +97,7 @@ rayink verify --job out/art.img.job.json --gpu
 
 | 命令 | 用途 |
 |---|---|
+| `rayink preview` | 生成前秒级预览盘面构图、黑位与色域预测、整数簇暗弧位置及固定视角色散效果 |
 | `rayink generate` | 将图片（`--image`）或内置测试卡（`--testcard` / `--radial-testcard`）生成为用户数据镜像 `.img` |
 | `rayink verify` | 独立重编码验证 `.img`，抽检 16 种光驱变体并生成模拟刻录预览图 |
 | `rayink palette` | 校准并打印当前调色板参数（幅度、色域覆盖率、对比度） |
