@@ -358,7 +358,10 @@ def cmd_generate(a):
     print("%s: LBA 0 = PSN 0x%06X at r = %.4f mm, user area %d clusters up to r = %.4f mm" % (a.media, lba0, r_first, user, r_last))
     print("generating %d clusters (%.2f GiB of user data, radius %.3f .. %.3f mm) -> %s" % (
         clusters, clusters * 65536 / 2 ** 30, r_first, float(sp.radius_of_cluster(off + clusters)), a.out))
-    st = runner.generate(job)
+    if a.gpu:
+        st = runner.generate_gpu(job, dll=a.gpu_dll, batch=a.gpu_batch, warmup=a.gpu_warmup)
+    else:
+        st = runner.generate(job)
     print(json.dumps(st, indent=1))
     json.dump(st, open(a.out + ".gen.json", "w"), indent=1)
 
@@ -590,9 +593,14 @@ def main(argv=None):
     pr_opts.add_argument("--save-all", action="store_true", help="also save individual target/predict/view/gamut PNGs next to --out")
     pr_opts.add_argument("--report", default=None, help="write layout and diagnostic metrics to a JSON file")
     pr.set_defaults(fn=cmd_preview)
+    default_gpugen_lib = "out/rayink_gpugen.dll" if os.name == "nt" else "out/librayink_gpugen.so"
     g = sub.add_parser("generate", help="image or test card -> user data image")
     add_common(g)
     add_artwork_args(g)
+    g.add_argument("--gpu", action="store_true", help="use CUDA generator (gpugen + %s)" % default_gpugen_lib)
+    g.add_argument("--gpu-dll", default=default_gpugen_lib, help="path to CUDA generator shared library")
+    g.add_argument("--gpu-batch", type=int, default=0, help="clusters per GPU batch (0 = auto)")
+    g.add_argument("--gpu-warmup", type=int, default=0, help="CPU warmup clusters for memo table (0 = auto)")
     g.set_defaults(fn=cmd_generate)
     c = sub.add_parser("card", help="ring test card: modes, drive models and index rings side by side")
     add_common(c)

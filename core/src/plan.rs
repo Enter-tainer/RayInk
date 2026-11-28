@@ -835,3 +835,41 @@ impl Planner {
         Some(PlanOut { frames, score, end, frame_ends, nonrobust, fail_or })
     }
 }
+
+pub struct ExportTrans {
+    pub end: u32,
+    pub score: f32,
+    pub bits: u64,
+    pub fail: u8,
+}
+
+pub struct ExportMemoEntry {
+    pub dbin: i32,
+    pub phi: u16,
+    pub kind: u8,
+    pub sig: i8,
+    pub start: u32,
+    pub trans: Vec<ExportTrans>,
+}
+
+/// Snapshot all entries currently stored in the process-wide shared memo table.
+pub fn export_shared_memo() -> Vec<ExportMemoEntry> {
+    let mut out = Vec::with_capacity(shared_memo_len());
+    for sh in shared_memo().iter() {
+        let g = sh.read().unwrap();
+        for (k, v) in g.iter() {
+            out.push(ExportMemoEntry {
+                dbin: k.dbin,
+                phi: k.phi,
+                kind: k.kind,
+                sig: k.sig,
+                start: k.start,
+                trans: v
+                    .iter()
+                    .map(|t| ExportTrans { end: t.end.pack(), score: t.score, bits: t.bits, fail: t.fail })
+                    .collect(),
+            });
+        }
+    }
+    out
+}

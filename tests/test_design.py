@@ -4,6 +4,7 @@ Run:  PYTHONPATH=. .venv/bin/python -m pytest -q tests   (or execute the file di
 """
 import os
 import numpy as np
+import pytest
 from rayink import core, runner
 from rayink.ref import bdecc, framedesign as fd
 from rayink.ref.bdconst import *
@@ -93,6 +94,25 @@ def test_cluster_pipeline(tmp="out/test_pipeline"):
     for ext in (".img", ".img.states"):
         os.unlink(tmp + ext)
 
+
+
+def test_gpugen_pipeline(tmp="out/test_gpugen"):
+    """Optional CUDA generator check: skipped if out/rayink_gpugen.{dll,so} is not built."""
+    dll = "out/rayink_gpugen.dll" if os.name == "nt" else "out/librayink_gpugen.so"
+    if not os.path.exists(dll):
+        pytest.skip("CUDA generator library not built (%s)" % dll)
+    os.makedirs("out", exist_ok=True)
+    job = dict(geometry=runner.NOMINAL_GEOMETRY, clusters=12, palette=[dict(name="G", period_cb=12.081)],
+               phase=dict(zone_um=50.0), out=tmp + ".img", lock=dict(g_m=3, beam_in=5.0))
+    g = runner.generate_gpu(job, dll=dll, batch=12, warmup=4, quiet=True)
+    assert g["bridge_failures"] == 0 and g["tail_mismatch"] == 0
+    assert g["score"] > 0
+    v = runner.verify(job, variants_every=3, quiet=True)
+    assert v["chain_breaks"] == 0
+    assert max(v["variant_diff_bits"]) == 0
+    assert v["patterns"][0]["amp_coherent"] > 0.59
+    for ext in (".img", ".img.states"):
+        os.unlink(tmp + ext)
 
 if __name__ == "__main__":
     for k, f in list(globals().items()):

@@ -259,34 +259,155 @@ pub fn solve_user(ldc_wanted: &[u8], psn: u32) -> Vec<u8> {
     let seq = scramble_seq(psn);
     let mut user = vec![0u8; CLUSTER_USER];
     for s in 0..SECTORS {
-        let mut sec = [0u8; SECTOR_BYTES];
-        for j in 0..SECTOR_BYTES {
-            let (u, v) = db_pos(s * SECTOR_BYTES + j);
-            sec[j] = ldc_wanted[u * LDC_COLS + v] ^ seq[j];
-        }
-        for &o in &fx.offs[s] {
-            sec[o] = 0;
-        }
-        let target = u32::from_be_bytes([sec[2048], sec[2049], sec[2050], sec[2051]]);
-        let e = edc(&sec[..SECTOR_USER]) ^ target;
-        let iv = &fx.inv[s];
-        let mut x = 0u32;
-        for i in 0..32 {
-            if (e >> i) & 1 == 1 {
-                x ^= iv[i];
-            }
-        }
-        for (q, &o) in fx.offs[s].iter().enumerate() {
-            let mut b = 0u8;
-            for k in 0..8 {
-                if (x >> (q * 8 + k)) & 1 == 1 {
-                    b |= 1 << (7 - k);
-                }
-            }
-            sec[o] = b;
-        }
-        debug_assert_eq!(edc(&sec[..SECTOR_USER]), target);
-        user[s * SECTOR_USER..(s + 1) * SECTOR_USER].copy_from_slice(&sec[..SECTOR_USER]);
+        solve_user_sector(ldc_wanted, fx, &seq, s, &mut user[s * SECTOR_USER..(s + 1) * SECTOR_USER]);
     }
     user
+}
+
+#[inline]
+fn solve_user_sector(ldc_wanted: &[u8], fx: &Fixers, seq: &[u8; SECTOR_BYTES], s: usize, out_sector: &mut [u8]) {
+    let mut sec = [0u8; SECTOR_BYTES];
+    for j in 0..SECTOR_BYTES {
+        let (u, v) = db_pos(s * SECTOR_BYTES + j);
+        sec[j] = ldc_wanted[u * LDC_COLS + v] ^ seq[j];
+    }
+    for &o in &fx.offs[s] {
+        sec[o] = 0;
+    }
+    let target = u32::from_be_bytes([sec[2048], sec[2049], sec[2050], sec[2051]]);
+    let e = edc(&sec[..SECTOR_USER]) ^ target;
+    let iv = &fx.inv[s];
+    let mut x = 0u32;
+    for i in 0..32 {
+        if (e >> i) & 1 == 1 {
+            x ^= iv[i];
+        }
+    }
+    for (q, &o) in fx.offs[s].iter().enumerate() {
+        let mut b = 0u8;
+        for k in 0..8 {
+            if (x >> (q * 8 + k)) & 1 == 1 {
+                b |= 1 << (7 - k);
+            }
+        }
+        sec[o] = b;
+    }
+    debug_assert_eq!(edc(&sec[..SECTOR_USER]), target);
+    out_sector.copy_from_slice(&sec[..SECTOR_USER]);
+}
+
+pub struct BridgeDeltaInfo {
+    pub sectors: Vec<usize>,
+    pub cols: Vec<usize>,
+}
+
+pub fn bridge_delta_info() -> &'static BridgeDeltaInfo {
+    static INFO: OnceLock<BridgeDeltaInfo> = OnceLock::new();
+    INFO.get_or_init(|| {
+        let fx = fixers();
+        let mut sectors = Vec::new();
+        let mut cols = Vec::new();
+        for s in 0..SECTORS {
+            let mut touched = false;
+            for j in 0..SECTOR_BYTES {
+                let (u, v) = db_pos(s * SECTOR_BYTES + j);
+                if u == 0 && v < 20 {
+                    assert!(j < SECTOR_USER, "bridge touched EDC byte");
+                    touched = true;
+                    cols.push((s * SECTOR_BYTES + j) / LDC_K);
+                }
+            }
+            if touched {
+                sectors.push(s);
+                for &o in &fx.offs[s] {
+                    cols.push((s * SECTOR_BYTES + o) / LDC_K);
+                }
+            }
+        }
+        cols.sort_unstable();
+        cols.dedup();
+        BridgeDeltaInfo { sectors, cols }
+    })
+}
+
+/// Apply the 20-byte frame-0 bridge delta (`ldc_wanted[0..20]` updated) onto baseline
+/// `user[65536]` and `rows_tail[(496 - 430) * 155]` (covering frames `430..496`).
+pub fn apply_bridge_delta(ldc_wanted: &[u8], psn: u32, user: &mut [u8], rows_tail: &mut [u8]) {
+    let info = bridge_delta_info();
+    let fx = fixers();
+    let seq = scramble_seq(psn);
+    for &s in &info.sectors {
+        solve_user_sector(ldc_wanted, fx, &seq, s, &mut user[s * SECTOR_USER..(s + 1) * SECTOR_USER]);
+    }
+    let mut sector_edcs = [0u32; SECTORS];
+    let mut edc_valid = [false; SECTORS];
+    let mut par = [0u8; 32];
+    let mut col = [0u8; LDC_K];
+    for &l in &info.cols {
+        for n in 0..LDC_K {
+            let k = l * LDC_K + n;
+            let s = k / SECTOR_BYTES;
+            let j = k % SECTOR_BYTES;
+            let plain = if j < SECTOR_USER {
+                user[s * SECTOR_USER + j]
+            } else {
+                if !edc_valid[s] {
+                    sector_edcs[s] = edc(&user[s * SECTOR_USER..(s + 1) * SECTOR_USER]);
+                    edc_valid[s] = true;
+                }
+                sector_edcs[s].to_be_bytes()[j - SECTOR_USER]
+            };
+            let b = plain ^ seq[j];
+            col[n] = b;
+            let (u, v) = ldc_pos(n, l);
+            if u >= DESIGN_FRAMES - 1 {
+                rows_tail[(u - (DESIGN_FRAMES - 1)) * FRAME_BYTES + ldc_byte_pos(v)] = b;
+            }
+        }
+        rs32().parity(col.iter().copied(), &mut par);
+        for j in 0..32 {
+            let (u, v) = ldc_pos(LDC_K + j, l);
+            if u >= DESIGN_FRAMES - 1 {
+                rows_tail[(u - (DESIGN_FRAMES - 1)) * FRAME_BYTES + ldc_byte_pos(v)] = par[j];
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_delta_matches_full_ecc() {
+        let mut ldc = vec![0u8; FRAMES * LDC_COLS];
+        for (i, b) in ldc[..DESIGN_FRAMES * LDC_COLS].iter_mut().enumerate() {
+            *b = ((i * 73 + 19) & 0xFF) as u8;
+        }
+        for k in 0..20 {
+            ldc[k] = 0;
+        }
+        for psn in [0x100000u32, 0x100020, 0x120000, 0x154320] {
+            let user_base = solve_user(&ldc, psn);
+            let rows_base = ecc_cluster(&user_base, psn, 0);
+            let mut user_delta = user_base;
+            let mut rows_tail_delta = rows_base[(DESIGN_FRAMES - 1) * FRAME_BYTES..FRAMES * FRAME_BYTES].to_vec();
+
+            let mut ldc_new = ldc.clone();
+            for k in 0..20 {
+                ldc_new[k] = ((k * 137 + psn as usize + 5) & 0xFF) as u8;
+            }
+            apply_bridge_delta(&ldc_new, psn, &mut user_delta, &mut rows_tail_delta);
+
+            let user_ref = solve_user(&ldc_new, psn);
+            let rows_ref = ecc_cluster(&user_ref, psn, 0);
+            assert_eq!(user_delta, user_ref, "user mismatch for psn 0x{:x}", psn);
+            assert_eq!(
+                rows_tail_delta,
+                &rows_ref[(DESIGN_FRAMES - 1) * FRAME_BYTES..FRAMES * FRAME_BYTES],
+                "rows_tail mismatch for psn 0x{:x}",
+                psn
+            );
+        }
+    }
 }

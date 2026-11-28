@@ -13,6 +13,9 @@ BIN = os.environ.get("RAYINK_CORE_BIN") or os.path.join(
 VGPU_BIN = os.environ.get("RAYINK_VGPU_BIN") or os.path.join(
     ROOT, "core", "target", "release", "vgpu" + (".exe" if os.name == "nt" else "")
 )
+GPUGEN_BIN = os.environ.get("RAYINK_GPUGEN_BIN") or os.path.join(
+    ROOT, "core", "target", "release", "gpugen" + (".exe" if os.name == "nt" else "")
+)
 TMP_DIR = os.path.join(ROOT, "out", "tmp")
 
 NOMINAL_GEOMETRY = dict(r0_mm=24.0, track_pitch_um=0.32, cb_nm=74.5, theta0_turns=0.0)
@@ -41,6 +44,29 @@ def _run(cmd, job, extra=(), quiet=False):
 
 def generate(job, quiet=False):
     return _run("gen", job, quiet=quiet)
+
+
+def generate_gpu(job, dll=None, batch=0, warmup=0, quiet=False):
+    ensure_built()
+    if not os.path.exists(GPUGEN_BIN):
+        raise FileNotFoundError("gpugen binary not found: %s (build with cargo build --release)" % GPUGEN_BIN)
+    os.makedirs(TMP_DIR, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", suffix=".json", dir=TMP_DIR, delete=False) as f:
+        json.dump(job, f)
+        path = f.name
+    extra = ["--json"]
+    if dll:
+        extra += ["--dll", dll]
+    if batch:
+        extra += ["--batch", str(batch)]
+    if warmup:
+        extra += ["--warmup", str(warmup)]
+    try:
+        p = subprocess.run([GPUGEN_BIN, path, *extra], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL if quiet else None, check=True)
+    finally:
+        os.unlink(path)
+    return json.loads(p.stdout)
 
 
 def verify(job, variants_every=0, acc=None, dump=None, quiet=False):
