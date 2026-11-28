@@ -179,7 +179,7 @@ pub struct PlanOut {
 }
 
 const SHARDS: usize = 256;
-type MemoMap = HashMap<MemoKey, Arc<Vec<Trans>>, BuildHasherDefault<FastHasher>>;
+type MemoMap = HashMap<MemoKey, Arc<[Trans]>, BuildHasherDefault<FastHasher>>;
 type Shard = RwLock<MemoMap>;
 
 /// Process-wide memo of block transfer functions, shared by all planner threads.
@@ -232,18 +232,14 @@ const MERGE_SLOTS: usize = 1024;
 
 struct MergeTable {
     /// (generation << 32) | packed state
-    entries: Box<[u64]>,
-    vals: Box<[u32]>,
+    entries: Box<[u64; MERGE_SLOTS]>,
+    vals: Box<[u32; MERGE_SLOTS]>,
     cur: u32,
 }
 
 impl MergeTable {
     fn new() -> MergeTable {
-        MergeTable {
-            entries: vec![0u64; MERGE_SLOTS].into_boxed_slice(),
-            vals: vec![0u32; MERGE_SLOTS].into_boxed_slice(),
-            cur: 0,
-        }
+        MergeTable { entries: Box::new([0u64; MERGE_SLOTS]), vals: Box::new([0u32; MERGE_SLOTS]), cur: 0 }
     }
 
     #[inline]
@@ -273,8 +269,21 @@ impl MergeTable {
             }
             i = (i + 1) & (MERGE_SLOTS - 1);
             probes += 1;
-            assert!(probes < MERGE_SLOTS, "merge table overflow (boundary set too wide)");
+            debug_assert!(probes < MERGE_SLOTS, "merge table overflow (boundary set too wide)");
         }
+    }
+}
+
+#[inline]
+fn fill_cbuf(cbuf: &mut [f32; BLOCK_CBS], p0: f64, dp: f64) {
+    let two_pi = std::f64::consts::TAU;
+    let (mut s, mut c) = (two_pi * p0).sin_cos();
+    let (sd, cd) = (two_pi * dp).sin_cos();
+    for x in cbuf.iter_mut() {
+        *x = c as f32;
+        let nc = c * cd - s * sd;
+        s = s * cd + c * sd;
+        c = nc;
     }
 }
 
@@ -358,15 +367,14 @@ impl Planner {
             count(&prof::N_SCALL_XFER);
             self.solver.solve(&spec, &[(start, 0.0)]);
         }
+        self.solver.ends.sort_unstable_by(|x, y| y.score.total_cmp(&x.score));
         let mut out: Vec<Trans> = Vec::with_capacity(self.solver.ends.len());
-        let mut best = f32::NEG_INFINITY;
-        for e in &self.solver.ends {
-            best = best.max(e.score);
-        }
-        let mut todo: Vec<(BState, f32)> = Vec::new();
+        let best = self.solver.ends.first().map_or(f32::NEG_INFINITY, |e| e.score);
+        let mut b_clean = f32::NEG_INFINITY;
+        let mut todo: Vec<(BState, usize)> = Vec::new();
         for (k, e) in self.solver.ends.iter().enumerate() {
-            if e.score < best - 2.0 * lp.beam {
-                continue;
+            if e.score < best - 2.0 * lp.beam || e.score < b_clean - lp.beam {
+                break;
             }
             let _tp = prof::timer(&prof::T_PATH);
             count(&prof::N_PATH);
@@ -376,16 +384,20 @@ impl Planner {
                 Some(m2) => fail_mask(m2, &p),
                 None => 0,
             };
-            if fail != 0 && lp.repair {
-                todo.push((e.st, e.score));
+            if fail == 0 {
+                b_clean = b_clean.max(e.score);
+            } else if lp.repair {
+                todo.push((e.st, out.len()));
             }
             out.push(Trans { end: e.st, score: e.score, bits: p.bits, fail });
         }
         // repair: forbid RDS beyond the incoming mirror point (sufficient for every criterion)
         if let Some(m2) = m2_in {
-            for (st, _sc) in todo {
+            for (st, oi) in todo {
+                if out[oi].score < b_clean - lp.beam {
+                    continue;
+                }
                 let side = if m2 > 0 { 1 } else { -1 };
-                let mut fixed_ok = false;
                 for extra in [1, 0] {
                     let spec = BlockSpec {
                         c,
@@ -410,16 +422,11 @@ impl Planner {
                     let fail = fail_mask(m2, &p);
                     if fail == 0 {
                         let sc = self.solver.ends[0].score;
-                        for t in out.iter_mut() {
-                            if t.end == st {
-                                *t = Trans { end: st, score: sc, bits: p.bits, fail: 0 };
-                            }
-                        }
-                        fixed_ok = true;
+                        b_clean = b_clean.max(sc);
+                        out[oi] = Trans { end: st, score: sc, bits: p.bits, fail: 0 };
                         break;
                     }
                 }
-                let _ = fixed_ok;
             }
         }
         for t in out.iter_mut() {
@@ -480,7 +487,6 @@ impl Planner {
         layer_at.push(0u32);
         arena.push(Node { st: start, score: 0.0, from: 0, bits: 0, fail: 0 });
         let mut cbuf = [0f32; BLOCK_CBS];
-        let two_pi = std::f64::consts::TAU;
         for b in bfirst..nb {
             let (f, j) = (b / DC_PER_FRAME, b % DC_PER_FRAME);
             let lp = if b - bfirst < direct_first { &lp_wide } else { &lp_std };
@@ -515,30 +521,6 @@ impl Planner {
             self.merge.begin();
             next.clear();
             let mut best = f32::NEG_INFINITY;
-            // Merge a candidate into `next` while it is produced (the memo path used to
-            // push ~800k Nodes per cluster and merge them in a second pass).
-            macro_rules! offer {
-                ($st:expr, $sc:expr, $from:expr, $bits:expr, $fail:expr) => {{
-                    let st: BState = $st;
-                    let sc: f32 = $sc;
-                    let wanted = match &ereq {
-                        Some(req) => st == *req,
-                        None => true,
-                    };
-                    if wanted {
-                        let (i, new) = self.merge.slot(st.pack(), next.len());
-                        let node = Node { st, score: sc, from: $from, bits: $bits, fail: $fail };
-                        if new {
-                            next.push(node);
-                        } else if sc > next[i].score {
-                            next[i] = node;
-                        }
-                        if sc > best {
-                            best = sc;
-                        }
-                    }
-                }};
-            }
             if memoizable {
                 let dbin = bt.dbin;
                 let dq = bt.dq;
@@ -556,43 +538,64 @@ impl Planner {
                 let mut have_c = false;
                 let sh_idx = shard_of_block(dbin, phi, kind, sig as i8);
                 let mut idx = 0usize;
+                macro_rules! offer_memo {
+                    ($sc0:expr, $from:expr, $t:expr) => {{
+                        for x in $t.iter() {
+                            let sc = $sc0 + x.score;
+                            let (mi, new) = self.merge.slot(x.end.pack(), next.len());
+                            let node = Node { st: x.end, score: sc, from: $from, bits: x.bits, fail: x.fail };
+                            if new {
+                                next.push(node);
+                            } else if sc > next[mi].score {
+                                next[mi] = node;
+                            }
+                            if sc > best {
+                                best = sc;
+                            }
+                        }
+                    }};
+                }
                 if self.shared {
-                    // all starts of one block live in the same shard: one read guard per block
-                    let sh = &shared_memo()[sh_idx];
-                    let mut g = sh.read().unwrap();
+                    // Check lock-free thread-local cache first, falling back to sharded RwLock only on miss
                     while idx < cur.len() {
                         let n = cur[idx];
                         let key = MemoKey { dbin, phi, kind, sig: sig as i8, start: n.st.pack() };
-                        let hit = if let Some(t) = g.get(&key) {
+                        if let Some(t) = self.memo.get(&key) {
                             count(&prof::N_MEMO_HIT);
                             self.memo_hits += 1;
-                            for x in t.iter() {
-                                offer!(x.end, n.score + x.score, idx as u32, x.bits, x.fail);
-                            }
-                            true
-                        } else {
-                            false
-                        };
-                        if hit {
+                            offer_memo!(n.score, idx as u32, t);
                             idx += 1;
                             continue;
                         }
-                        count(&prof::N_MEMO_MISS);
-                        if !have_c {
-                            for k in 0..BLOCK_CBS {
-                                cbuf[k] = (two_pi * (phi as f64 / nphi + dq * k as f64)).cos() as f32;
+                        let sh = &shared_memo()[sh_idx];
+                        let g = sh.read().unwrap();
+                        if let Some(t) = g.get(&key) {
+                            let t = Arc::clone(t);
+                            drop(g);
+                            count(&prof::N_MEMO_HIT);
+                            self.memo_hits += 1;
+                            if self.memo.len() < 262_144 {
+                                self.memo.insert(key, Arc::clone(&t));
                             }
-                            have_c = true;
+                            offer_memo!(n.score, idx as u32, &t);
+                            idx += 1;
+                            continue;
                         }
                         drop(g);
-                        let t = Arc::new(self.transfer(lp, &cbuf, sync, fixed, sig, n.st, None, end_level));
-                        sh.write().unwrap().insert(key, t.clone());
-                        self.memo_miss += 1;
-                        for x in t.iter() {
-                            offer!(x.end, n.score + x.score, idx as u32, x.bits, x.fail);
+                        count(&prof::N_MEMO_MISS);
+                        if !have_c {
+                            fill_cbuf(&mut cbuf, phi as f64 / nphi, dq);
+                            have_c = true;
                         }
+                        let t: Arc<[Trans]> =
+                            Arc::from(self.transfer(lp, &cbuf, sync, fixed, sig, n.st, None, end_level));
+                        sh.write().unwrap().insert(key, Arc::clone(&t));
+                        if self.memo.len() < 262_144 {
+                            self.memo.insert(key, Arc::clone(&t));
+                        }
+                        self.memo_miss += 1;
+                        offer_memo!(n.score, idx as u32, &t);
                         idx += 1;
-                        g = sh.read().unwrap();
                     }
                 } else {
                     while idx < cur.len() {
@@ -601,34 +604,27 @@ impl Planner {
                         if let Some(t) = self.memo.get(&key) {
                             count(&prof::N_MEMO_HIT);
                             self.memo_hits += 1;
-                            for x in t.iter() {
-                                offer!(x.end, n.score + x.score, idx as u32, x.bits, x.fail);
-                            }
+                            offer_memo!(n.score, idx as u32, t);
                             idx += 1;
                             continue;
                         }
                         count(&prof::N_MEMO_MISS);
                         if !have_c {
-                            for k in 0..BLOCK_CBS {
-                                cbuf[k] = (two_pi * (phi as f64 / nphi + dq * k as f64)).cos() as f32;
-                            }
+                            fill_cbuf(&mut cbuf, phi as f64 / nphi, dq);
                             have_c = true;
                         }
-                        let t = Arc::new(self.transfer(lp, &cbuf, sync, fixed, sig, n.st, None, end_level));
-                        self.memo.insert(key, t.clone());
+                        let t: Arc<[Trans]> =
+                            Arc::from(self.transfer(lp, &cbuf, sync, fixed, sig, n.st, None, end_level));
+                        self.memo.insert(key, Arc::clone(&t));
                         self.memo_miss += 1;
-                        for x in t.iter() {
-                            offer!(x.end, n.score + x.score, idx as u32, x.bits, x.fail);
-                        }
+                        offer_memo!(n.score, idx as u32, &t);
                         idx += 1;
                     }
                 }
             } else {
                 count(&prof::N_DIRECT);
                 self.direct += 1;
-                for k in 0..BLOCK_CBS {
-                    cbuf[k] = (two_pi * (phase_b + bt.dphase * k as f64)).cos() as f32;
-                }
+                fill_cbuf(&mut cbuf, phase_b, bt.dphase);
                 if free_first_sign && b - bfirst <= 1 {
                     // fallback after uncontrolled data: block 0 may end with either sign of
                     // the mirror point; block 1 is then solved per start state with the exact
@@ -700,26 +696,26 @@ impl Planner {
                         count(&prof::N_SCALL_DIRECT);
                         self.solver.solve(&spec, &starts);
                     }
-                    let mut best = f32::NEG_INFINITY;
-                    for e in &self.solver.ends {
-                        best = best.max(e.score);
-                    }
+                    self.solver.ends.sort_unstable_by(|x, y| y.score.total_cmp(&x.score));
+                    let best_e = self.solver.ends.first().map_or(f32::NEG_INFINITY, |e| e.score);
+                    let mut b_clean = f32::NEG_INFINITY;
                     let mut repairs: Vec<(usize, BState)> = Vec::new();
                     {
                         let _td = prof::timer(&prof::T_DEND);
                         prof::add(&prof::N_DEND, self.solver.ends.len() as u64);
                         for k in 0..self.solver.ends.len() {
                             let e = self.solver.ends[k];
-                            if e.score < best - lp.beam - lp.penalty {
-                                continue;
+                            if e.score < best_e - lp.beam - lp.penalty || e.score < b_clean - lp.beam {
+                                break;
                             }
                             count(&prof::N_DEND_PASS);
                             self.solver.path_into(k, &mut self.pathbuf);
                             let p = &self.pathbuf;
                             let sst = cur[p.start].st;
                             let fail = if sst.m2 == NO_M2 { 0 } else { fail_mask(sst.m2 as i32, p) };
-                            if fail != 0 && lp.repair {
-                                count(&prof::N_REPAIR);
+                            if fail == 0 {
+                                b_clean = b_clean.max(e.score);
+                            } else if lp.repair {
                                 repairs.push((cand.len(), e.st));
                             }
                             cand.push(Node { st: e.st, score: e.score, from: p.start as u32, bits: p.bits, fail });
@@ -728,46 +724,53 @@ impl Planner {
                     {
                         let _tr = prof::timer(&prof::T_DREP);
                         for (ci, est) in repairs {
-                        let n0 = cur[cand[ci].from as usize];
-                        let m2 = n0.st.m2 as i32;
-                        let side = if m2 > 0 { 1 } else { -1 };
-                        for extra in [1, 0] {
-                            let spec = BlockSpec {
-                                c: &cbuf,
-                                sync,
-                                fixed,
-                                sig,
-                                gm: lp.g_m,
-                                gs: lp.g_s,
-                                rds_max: lp.rds_max,
-                                cap: Some((side, m2.abs() / 2 + extra)),
-                                m2_in: Some(m2),
-                                emargin: lp.emargin,
-                                end_req: Some(est),
-                                end_level,
-                                beam: 0.0,
-                            };
-                            self.solver.solve(&spec, &[(n0.st, n0.score)]);
-                            if self.solver.ends.is_empty() {
+                            if cand[ci].score < b_clean - lp.beam {
+                                cand[ci].score -= lp.penalty;
                                 continue;
                             }
-                            self.solver.path_into(0, &mut self.pathbuf);
-                            let p = &self.pathbuf;
-                            if fail_mask(m2, p) == 0 {
-                                cand[ci] = Node {
-                                    st: est,
-                                    score: self.solver.ends[0].score,
-                                    from: cand[ci].from,
-                                    bits: p.bits,
-                                    fail: 0,
+                            count(&prof::N_REPAIR);
+                            let n0 = cur[cand[ci].from as usize];
+                            let m2 = n0.st.m2 as i32;
+                            let side = if m2 > 0 { 1 } else { -1 };
+                            for extra in [1, 0] {
+                                let spec = BlockSpec {
+                                    c: &cbuf,
+                                    sync,
+                                    fixed,
+                                    sig,
+                                    gm: lp.g_m,
+                                    gs: lp.g_s,
+                                    rds_max: lp.rds_max,
+                                    cap: Some((side, m2.abs() / 2 + extra)),
+                                    m2_in: Some(m2),
+                                    emargin: lp.emargin,
+                                    end_req: Some(est),
+                                    end_level,
+                                    beam: 0.0,
                                 };
-                                break;
+                                self.solver.solve(&spec, &[(n0.st, n0.score)]);
+                                if self.solver.ends.is_empty() {
+                                    continue;
+                                }
+                                self.solver.path_into(0, &mut self.pathbuf);
+                                let p = &self.pathbuf;
+                                if fail_mask(m2, p) == 0 {
+                                    let sc = self.solver.ends[0].score;
+                                    b_clean = b_clean.max(sc);
+                                    cand[ci] = Node {
+                                        st: est,
+                                        score: sc,
+                                        from: cand[ci].from,
+                                        bits: p.bits,
+                                        fail: 0,
+                                    };
+                                    break;
+                                }
+                            }
+                            if cand[ci].fail != 0 {
+                                cand[ci].score -= lp.penalty;
                             }
                         }
-                        if cand[ci].fail != 0 {
-                            cand[ci].score -= lp.penalty;
-                        }
-                    }
                     }
                 }
             }

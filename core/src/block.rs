@@ -6,6 +6,8 @@ use crate::consts::*;
 use crate::prof::{self, count};
 use crate::trellis::{CLASSMASK, CODES, DCW, DMASK_FREE, NCODES, WFIT_FREE, WORDS, W_BASE, W_CODE, W_END, W_HI, W_LO, C11};
 
+use std::sync::OnceLock;
+
 pub const NO_M2: i16 = i16::MIN;
 
 /// State at a DC block boundary (after the word that ends at the DC bit).
@@ -94,6 +96,113 @@ const NSTATE: usize = 1 << 14;
 const RING: usize = 8;
 const MAXL: usize = 24;
 
+const N_CLS_DP: usize = 18;
+const N_CLS_START: usize = 26;
+const N_RDS: usize = 13;
+const N_STATES_START: usize = N_CLS_START * N_RDS; // 338
+const RING_C: usize = 8;
+const END_DEDUP_SLOTS: usize = 1024;
+
+struct CompactTables {
+    raw_to_compact: [i8; 128],
+    compact_to_raw: [u8; N_CLS_START],
+    cls_mask: [u16; N_CLS_START],
+    w_pl: [u8; N_CLS_START],
+    w_next_cls: [[u8; 13]; N_CLS_START],
+    w_drds: [[i8; 13]; N_CLS_START],
+    w_lo: [[i8; 13]; N_CLS_START],
+    w_hi: [[i8; 13]; N_CLS_START],
+    w_nl: [u8; 13],
+}
+
+fn compact_tables() -> &'static CompactTables {
+    static CT: OnceLock<CompactTables> = OnceLock::new();
+    CT.get_or_init(|| {
+        let mut raw_to_compact = [-1i8; 128];
+        let mut compact_to_raw = [0u8; N_CLS_START];
+        let mut idx = 0usize;
+        let mut add_cls = |raw_to_c: &mut [i8; 128], c_to_raw: &mut [u8; N_CLS_START], prev: usize, lv: usize, a: usize, need: usize, fl: usize| {
+            let raw = prev | (lv << 1) | (a << 2) | (need << 4) | (fl << 5);
+            raw_to_c[raw] = idx as i8;
+            c_to_raw[idx] = raw as u8;
+            idx += 1;
+        };
+        for a in 0..4 {
+            for prev in 0..2 {
+                if a == 2 && prev == 1 {
+                    continue;
+                }
+                for lv in 0..2 {
+                    add_cls(&mut raw_to_compact, &mut compact_to_raw, prev, lv, a, 0, 0);
+                }
+            }
+        }
+        for lv in 0..2 {
+            add_cls(&mut raw_to_compact, &mut compact_to_raw, 0, lv, 0, 1, 0);
+        }
+        for lv in 0..2 {
+            add_cls(&mut raw_to_compact, &mut compact_to_raw, 0, lv, 0, 0, 1);
+        }
+        assert_eq!(raw_to_compact.iter().filter(|&&v| v >= 0).count(), N_CLS_DP);
+        for prev in 0..2 {
+            for lv in 0..2 {
+                add_cls(&mut raw_to_compact, &mut compact_to_raw, prev, lv, 1, 0, 2);
+            }
+        }
+        for prev in 0..2 {
+            for lv in 0..2 {
+                add_cls(&mut raw_to_compact, &mut compact_to_raw, prev, lv, 3, 0, 2);
+            }
+        }
+        drop(add_cls);
+        assert_eq!(idx, N_CLS_START);
+
+        let mut cls_mask = [0u16; N_CLS_START];
+        let mut w_pl = [0u8; N_CLS_START];
+        let mut w_next_cls = [[0u8; 13]; N_CLS_START];
+        let mut w_drds = [[0i8; 13]; N_CLS_START];
+        let mut w_lo = [[0i8; 13]; N_CLS_START];
+        let mut w_hi = [[0i8; 13]; N_CLS_START];
+        let mut w_nl = [0u8; 13];
+        for wi in 0..13 {
+            w_nl[wi] = (WORDS[wi].n / 2) as u8;
+        }
+        for c_cls in 0..N_CLS_START {
+            let raw = compact_to_raw[c_cls] as usize;
+            let prev = raw & 1;
+            let lv = (raw >> 1) & 1;
+            let a = (raw >> 2) & 3;
+            let pl = prev * 2 + lv;
+            w_pl[c_cls] = pl as u8;
+            cls_mask[c_cls] = CLASSMASK[raw];
+            for wi in 0..13 {
+                if (cls_mask[c_cls] >> wi) & 1 != 0 {
+                    let dst_raw = (W_BASE[pl][a][wi] & 0x7f) as usize;
+                    let dst_c = raw_to_compact[dst_raw];
+                    assert!(
+                        dst_c >= 0 && (dst_c as usize) < N_CLS_DP,
+                        "compact transition escaped 0..18: src_raw={} wi={} dst_raw={}",
+                        raw,
+                        wi,
+                        dst_raw
+                    );
+                    w_next_cls[c_cls][wi] = dst_c as u8;
+                    w_drds[c_cls][wi] = W_END[pl][wi] as i8;
+                    w_lo[c_cls][wi] = W_LO[pl][wi] as i8;
+                    w_hi[c_cls][wi] = W_HI[pl][wi] as i8;
+                }
+            }
+        }
+        CompactTables { raw_to_compact, compact_to_raw, cls_mask, w_pl, w_next_cls, w_drds, w_lo, w_hi, w_nl }
+    })
+}
+
+#[inline(always)]
+fn r_min_p(p: usize, rmax: i32) -> i32 {
+    let lo = -rmax;
+    if ((lo & 1) as usize) != p { lo + 1 } else { lo }
+}
+
 #[inline]
 fn sid(prev: u8, level: i32, a: u32, need: u32, fl: u32, rds: i32) -> u32 {
     (prev as u32) | (((level < 0) as u32) << 1) | (a << 2) | (need << 4) | (fl << 5) | (((rds + RDS_OFF) as u32) << 7)
@@ -120,6 +229,16 @@ pub struct BlockSolver {
     /// for every (prev, level) and RDS value: words whose in-word RDS bounds hold
     bmask: Box<[[u16; 128]; 4]>,
     bmask_rmax: i32,
+    /// L1-resident compact solver tables & ring for rds_max <= 12
+    ct: &'static CompactTables,
+    cell_c: [[Cell; N_STATES_START]; RING_C],
+    touched_c: [Vec<u16>; RING_C],
+    scores_buf: Vec<f32>,
+    bmask_c: [[[u16; N_RDS]; 2]; 4],
+    bmask_c_rmax: i32,
+    end_keys: [u64; END_DEDUP_SLOTS],
+    end_idx: [u16; END_DEDUP_SLOTS],
+    end_gen: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -156,6 +275,53 @@ impl BlockSolver {
             sync: [0; SYNC_CBS],
             bmask: Box::new([[0u16; 128]; 4]),
             bmask_rmax: i32::MIN,
+            ct: compact_tables(),
+            cell_c: [[Cell { score: NEG_INF, bp: 0 }; N_STATES_START]; RING_C],
+            touched_c: std::array::from_fn(|_| Vec::with_capacity(256)),
+            scores_buf: Vec::with_capacity(256),
+            bmask_c: [[[0u16; N_RDS]; 2]; 4],
+            bmask_c_rmax: i32::MIN,
+            end_keys: [0u64; END_DEDUP_SLOTS],
+            end_idx: [0u16; END_DEDUP_SLOTS],
+            end_gen: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn relax_c(&mut self, slot: usize, cid: u16, sc: f32, from: u16, word: u8, src: u8) {
+        unsafe {
+            let c = self.cell_c.get_unchecked_mut(slot).get_unchecked_mut(cid as usize);
+            if sc > c.score {
+                if c.score == NEG_INF {
+                    self.touched_c.get_unchecked_mut(slot).push(cid);
+                }
+                c.score = sc;
+                c.bp = Cell::pack(from, word, src);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn offer_end_dedup(&mut self, e: EndInfo) {
+        let key = e.st.pack();
+        let mut i = (key.wrapping_mul(0x9E37_79B1) >> 22) as usize & (END_DEDUP_SLOTS - 1);
+        let tag = (self.end_gen as u64) << 32;
+        loop {
+            let cur = self.end_keys[i];
+            if (cur >> 32) as u32 != self.end_gen {
+                self.end_keys[i] = tag | key as u64;
+                self.end_idx[i] = self.ends.len() as u16;
+                self.ends.push(e);
+                return;
+            }
+            if cur as u32 == key {
+                let ei = self.end_idx[i] as usize;
+                if e.score > self.ends[ei].score {
+                    self.ends[ei] = e;
+                }
+                return;
+            }
+            i = (i + 1) & (END_DEDUP_SLOTS - 1);
         }
     }
 
@@ -190,13 +356,364 @@ impl BlockSolver {
 
     /// Solve the block.  Fills `self.ends` (best path per distinct end state).
     pub fn solve(&mut self, sp: &BlockSpec, starts: &[(BState, f32)]) {
-        self.solve_beam(sp, starts, sp.beam);
+        if !self.solve_beam_compact(sp, starts, sp.beam) {
+            self.solve_beam_wide(sp, starts, sp.beam);
+        }
         if self.ends.is_empty() && sp.beam > 0.0 {
-            self.solve_beam(sp, starts, 0.0);
+            if !self.solve_beam_compact(sp, starts, 0.0) {
+                self.solve_beam_wide(sp, starts, 0.0);
+            }
         }
     }
 
-    fn solve_beam(&mut self, sp: &BlockSpec, starts: &[(BState, f32)], beam: f32) {
+    fn solve_beam_compact(&mut self, sp: &BlockSpec, starts: &[(BState, f32)], beam: f32) -> bool {
+        let rmax = sp.rds_max;
+        if rmax > 12 {
+            return false;
+        }
+        let nbits = sp.fixed.len();
+        debug_assert!(nbits == 26 || nbits == 46);
+        let nl = nbits / 2;
+        let sync_len = if sp.sync.is_some() { SYNC_CBS } else { 0 };
+        debug_assert_eq!(sp.c.len(), sync_len + nbits * 3 / 2);
+
+        let ct = self.ct;
+        let mut p0: Option<usize> = None;
+        let mut init_list = [(0u16, 0.0f32, 0usize); 64];
+        let mut n_init = 0usize;
+        if starts.len() > init_list.len() {
+            return false;
+        }
+        for (k, (st, sc0)) in starts.iter().enumerate() {
+            let (mut level, mut rds) = (st.level as i32, st.rds as i32);
+            let mut sc = *sc0;
+            let (mut prev, mut a, mut fl) = (st.prev, st.a as u32, st.fl as u32);
+            if let Some(sync) = &sp.sync {
+                for t in 0..SYNC_CBS {
+                    if sync[t] != 0 {
+                        level = -level;
+                    }
+                    rds += level;
+                    sc += level as f32 * sp.c[t];
+                }
+                prev = sync[SYNC_CBS - 1];
+                a = 0;
+                fl = 0;
+            }
+            if rds.abs() > rmax {
+                continue;
+            }
+            let p = (rds & 1) as usize;
+            match p0 {
+                None => p0 = Some(p),
+                Some(ep) if ep != p => return false,
+                _ => {}
+            }
+            let raw_cls = ((prev as usize) & 1) | (((level < 0) as usize) << 1) | ((a as usize) << 2) | ((fl as usize) << 5);
+            let c_cls = ct.raw_to_compact[raw_cls];
+            if c_cls < 0 {
+                return false;
+            }
+            let r_idx = ((rds - r_min_p(p, rmax)) >> 1) as usize;
+            let cid = (c_cls as usize * N_RDS + r_idx) as u16;
+            init_list[n_init] = (cid, sc, k);
+            n_init += 1;
+        }
+
+        let _ts = prof::timer(&prof::T_SOLVE);
+        count(&prof::N_SOLVE);
+        crate::dump::maybe_dump(sp, starts);
+        self.nbits = nbits;
+        self.sync_len = sync_len;
+        self.ends.clear();
+        self.cand.clear();
+        self.start_rds.clear();
+        for (st, _) in starts {
+            self.start_rds.push((st.level as i32, st.rds as i32));
+        }
+        if let Some(sync) = &sp.sync {
+            self.sync = *sync;
+        }
+        let Some(p0) = p0 else {
+            return true;
+        };
+
+        for slot in 0..RING_C {
+            for &cid in &self.touched_c[slot] {
+                self.cell_c[slot][cid as usize].score = NEG_INF;
+            }
+            self.touched_c[slot].clear();
+        }
+
+        if self.bmask_c_rmax != rmax {
+            for pl in 0..4 {
+                for p in 0..2 {
+                    let rmin = r_min_p(p, rmax);
+                    for r_idx in 0..N_RDS {
+                        let rds = rmin + 2 * r_idx as i32;
+                        let mut m = 0u16;
+                        if rds.abs() <= rmax {
+                            for wi in 0..13 {
+                                if rds + W_LO[pl][wi] >= -rmax && rds + W_HI[pl][wi] <= rmax {
+                                    m |= 1 << wi;
+                                }
+                            }
+                        }
+                        self.bmask_c[pl][p][r_idx] = m;
+                    }
+                }
+            }
+            self.bmask_c_rmax = rmax;
+        }
+
+        self.end_gen = self.end_gen.wrapping_add(1);
+        if self.end_gen == 0 {
+            self.end_keys.fill(0);
+            self.end_gen = 1;
+        }
+
+        for i in 0..n_init {
+            let (cid, sc, k) = init_list[i];
+            self.relax_c(0, cid, sc, k as u16, 0, 0);
+        }
+
+        let rmin_pair = [r_min_p(0, rmax), r_min_p(1, rmax)];
+        let diff_rmin_pair = [rmin_pair[0] - rmin_pair[1], rmin_pair[1] - rmin_pair[0]];
+        let all_free = sp.fixed.iter().all(|&f| f == 2);
+
+        for li in 0..nl {
+            let slot = li & (RING_C - 1);
+            let p_cur = p0 ^ (li & 1);
+            let rmin_cur = rmin_pair[p_cur];
+            let i = li * 2;
+            let pcb = sync_len + li * 3;
+            let mut states = std::mem::take(&mut self.layers[li].states);
+            let mut back = std::mem::take(&mut self.layers[li].back);
+            let mut src = std::mem::take(&mut self.layers[li].src);
+            states.clear();
+            back.clear();
+            src.clear();
+            self.scores_buf.clear();
+
+            let mut touched_cur = std::mem::take(&mut self.touched_c[slot]);
+            prof::add(&prof::N_STATES, touched_cur.len() as u64);
+            prof::add(&prof::N_LAYERS, 1);
+
+            let mut layer_best = NEG_INF;
+            for &cid in &touched_cur {
+                let c = unsafe { *self.cell_c.get_unchecked(slot).get_unchecked(cid as usize) };
+                unsafe { self.cell_c.get_unchecked_mut(slot).get_unchecked_mut(cid as usize).score = NEG_INF };
+                let (f, w, s) = Cell::unpack(c.bp);
+                let c_cls = (cid as usize) / N_RDS;
+                let r_idx = (cid as usize) - c_cls * N_RDS;
+                let rds = rmin_cur + 2 * r_idx as i32;
+                let raw_id = (ct.compact_to_raw[c_cls] as u32) | (((rds + RDS_OFF) as u32) << 7);
+                states.push(raw_id);
+                back.push((f, w));
+                src.push(s);
+                self.scores_buf.push(c.score);
+                layer_best = layer_best.max(c.score);
+            }
+
+            let thresh = if beam > 0.0 { layer_best - beam } else { NEG_INF };
+            let room = nbits - 2 - i;
+            let mut dot = [0f32; NCODES];
+            for (ci, code) in CODES.iter().enumerate() {
+                if pcb + code.len <= sp.c.len() {
+                    let mut lv = 1f32;
+                    let mut acc = 0f32;
+                    for k in 0..code.len {
+                        if code.c[k] != 0 {
+                            lv = -lv;
+                        }
+                        acc += lv * sp.c[pcb + k];
+                    }
+                    dot[ci] = acc;
+                }
+            }
+            let fits = |bits: u8, n: usize, skip_last: bool| -> bool {
+                let m = if skip_last { n - 1 } else { n };
+                for k in 0..m {
+                    let f = sp.fixed[i + k];
+                    if f != 2 && f != (bits >> (n - 1 - k)) & 1 {
+                        return false;
+                    }
+                }
+                true
+            };
+            let mut wfit = WFIT_FREE[room];
+            if !all_free {
+                wfit = 0;
+                for (wi, w) in WORDS.iter().enumerate() {
+                    if w.n <= room && fits(w.bits, w.n, false) {
+                        wfit |= 1 << wi;
+                    }
+                }
+            }
+            let mut wdelta = [[0f32; 13]; 4];
+            for pl in 0..4 {
+                let lf = if pl % 2 == 0 { 1f32 } else { -1f32 };
+                let prev = pl / 2;
+                for wi in 0..13 {
+                    wdelta[pl][wi] = lf * dot[W_CODE[prev][wi] as usize];
+                }
+            }
+            let mut dmask = DMASK_FREE[room];
+            if !all_free {
+                dmask = 0;
+                for (di, d) in DCW.iter().enumerate() {
+                    if d.n == room + 2 && fits(d.bits, d.n, true) {
+                        dmask |= 1 << di;
+                    }
+                }
+            }
+
+            let diff_rmin = diff_rmin_pair[p_cur];
+            for (idx, &cid) in touched_cur.iter().enumerate() {
+                let sc = unsafe { *self.scores_buf.get_unchecked(idx) };
+                if sc < thresh {
+                    continue;
+                }
+                let c_cls = (cid as usize) / N_RDS;
+                let r_idx = (cid as usize) - c_cls * N_RDS;
+                let rds = rmin_cur + 2 * r_idx as i32;
+                let raw = ct.compact_to_raw[c_cls];
+                let prev = raw & 1;
+                let lv = (raw >> 1) & 1;
+                let level: i32 = if lv == 1 { -1 } else { 1 };
+                let a = (raw >> 2) & 3;
+                let need = (raw >> 4) & 1;
+                let fl = (raw >> 5) & 3;
+                let lf = level as f32;
+                let pl = ct.w_pl[c_cls] as usize;
+
+                let mut dm = dmask;
+                while dm != 0 {
+                    let di = dm.trailing_zeros() as usize;
+                    dm &= dm - 1;
+                    let d = &DCW[di];
+                    let two = d.n == 2;
+                    let ca = if d.a == C11 { C11 + prev as usize } else { d.a };
+                    let cb = if d.b == C11 { C11 + prev as usize } else { d.b };
+                    let (ka, kb) = (&CODES[ca], &CODES[cb]);
+                    if need == 1 && !(ka.s010 && kb.s010) {
+                        continue;
+                    }
+                    if a == 3 && (ka.s010 || kb.s010) {
+                        continue;
+                    }
+                    if fl == 1 && !two {
+                        continue;
+                    }
+                    let (ea, eb) = (rds + level * ka.end, rds + level * kb.end);
+                    if sp.sig * (ea + eb) < 2 * sp.gm {
+                        continue;
+                    }
+                    let (pa, pb) = (rds + level * ka.pre, rds + level * kb.pre);
+                    let ok = match sp.m2_in {
+                        Some(m2) => [ea, eb, pa, pb].iter().all(|&e| (m2 - e).abs() - e.abs() >= sp.emargin),
+                        None => [ea, eb, pa, pb].iter().all(|&e| sp.sig * e >= sp.gs),
+                    };
+                    if !ok {
+                        continue;
+                    }
+                    let (lo, hi) = if level > 0 { (rds + ka.lo, rds + ka.hi) } else { (rds - ka.hi, rds - ka.lo) };
+                    if lo < -rmax || hi > rmax {
+                        continue;
+                    }
+                    if let Some((side, bound)) = sp.cap {
+                        if (if side > 0 { hi } else { -lo }) > bound {
+                            continue;
+                        }
+                    }
+                    let nlevel = if ka.flip { -level } else { level };
+                    if let Some(el) = sp.end_level {
+                        if nlevel != el {
+                            continue;
+                        }
+                    }
+                    let (na, nfl) = if two {
+                        (if a == 2 { 3 } else { 1 }, if prev == 1 { 2 } else { 0 })
+                    } else {
+                        (0, (d.n == 6) as u32)
+                    };
+                    let st = BState {
+                        prev: ka.last,
+                        level: nlevel as i8,
+                        a: na as u8,
+                        fl: nfl as u8,
+                        rds: ea as i16,
+                        m2: (ea + eb) as i16,
+                    };
+                    if let Some(req) = &sp.end_req {
+                        if *req != st {
+                            continue;
+                        }
+                    }
+                    self.offer_end_dedup(EndInfo {
+                        st,
+                        score: sc + lf * dot[ca],
+                        from_layer: li as u16,
+                        from_idx: idx as u16,
+                        dcw: di as u8,
+                    });
+                }
+
+                let mut m = ct.cls_mask[c_cls] & wfit & self.bmask_c[pl][p_cur][r_idx];
+                if let Some((side, bound)) = sp.cap {
+                    while m != 0 {
+                        let wi = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        let lo = rds + ct.w_lo[c_cls][wi] as i32;
+                        let hi = rds + ct.w_hi[c_cls][wi] as i32;
+                        if (if side > 0 { hi } else { -lo }) > bound {
+                            continue;
+                        }
+                        let dl = ct.w_nl[wi] as usize;
+                        let drds = ct.w_drds[c_cls][wi] as i32;
+                        let dr_idx = if dl & 1 == 0 { drds >> 1 } else { (drds + diff_rmin) >> 1 };
+                        let ncid = (ct.w_next_cls[c_cls][wi] as usize * N_RDS + r_idx + dr_idx as usize) as u16;
+                        self.relax_c(
+                            (li + dl) & (RING_C - 1),
+                            ncid,
+                            sc + wdelta[pl][wi],
+                            idx as u16,
+                            wi as u8,
+                            li as u8,
+                        );
+                    }
+                } else {
+                    while m != 0 {
+                        let wi = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        let dl = ct.w_nl[wi] as usize;
+                        let drds = ct.w_drds[c_cls][wi] as i32;
+                        let dr_idx = if dl & 1 == 0 { drds >> 1 } else { (drds + diff_rmin) >> 1 };
+                        let ncid = (ct.w_next_cls[c_cls][wi] as usize * N_RDS + r_idx + dr_idx as usize) as u16;
+                        self.relax_c(
+                            (li + dl) & (RING_C - 1),
+                            ncid,
+                            sc + wdelta[pl][wi],
+                            idx as u16,
+                            wi as u8,
+                            li as u8,
+                        );
+                    }
+                }
+            }
+
+            touched_cur.clear();
+            self.touched_c[slot] = touched_cur;
+            self.layers[li].states = states;
+            self.layers[li].back = back;
+            self.layers[li].src = src;
+        }
+
+        prof::add(&prof::N_CAND, self.ends.len() as u64);
+        true
+    }
+
+    fn solve_beam_wide(&mut self, sp: &BlockSpec, starts: &[(BState, f32)], beam: f32) {
         let _ts = prof::timer(&prof::T_SOLVE);
         count(&prof::N_SOLVE);
         crate::dump::maybe_dump(sp, starts);

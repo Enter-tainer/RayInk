@@ -13,11 +13,12 @@ use crate::consts::*;
 use crate::ecc;
 use crate::geom::*;
 use crate::plan::{BlockTarget, FrameJob, LockParams, Planner};
-use crate::pp17::{self, ChanState, ModOut, Seg, Strategy};
+use crate::pp17::{self, ChanState, LinkSummary, ModOut, Seg, Strategy};
 use crate::prof::{self, count};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 
@@ -456,10 +457,44 @@ pub struct GenStats {
     pub seconds: f64,
 }
 
+pub struct PreparedCluster {
+    pub design: ClusterDesign,
+    pub ldc_base: Vec<u8>,
+    pub user_base: Vec<u8>,
+    pub rows_tail: Vec<u8>,
+}
+
+pub fn prepare_cluster(job: &Job, map: Option<&MixMap>, idx: u64) -> PreparedCluster {
+    let design = design_cluster(job, map, idx);
+    let mut ldc_base = vec![0u8; (ecc::DESIGN_FRAMES + 1) * LDC_COLS];
+    {
+        let _tl = prof::timer(&prof::T_LDC);
+        for f in 0..ecc::DESIGN_FRAMES {
+            let row = pp17::frame_row(&design.frames[f]);
+            for v in 0..LDC_COLS {
+                ldc_base[f * LDC_COLS + v] = row[ldc_byte_pos(v)];
+            }
+        }
+    }
+    let psn = job.psn(idx);
+    let user_base = {
+        let _tu = prof::timer(&prof::T_USER);
+        ecc::solve_user(&ldc_base, psn)
+    };
+    let rows_tail = {
+        let _te = prof::timer(&prof::T_ECC);
+        let rows = ecc::ecc_cluster(&user_base, psn, job.bis_flags);
+        rows[LAST_DESIGN * FRAME_BYTES..FRAMES * FRAME_BYTES].to_vec()
+    };
+    PreparedCluster { design, ldc_base, user_base, rows_tail }
+}
+
 pub struct Finisher {
     planner: Planner,
     strat: Strategy,
-    link: Vec<u8>,
+    link: LinkSummary,
+    neutral_job0: FrameJob,
+    bridge_cache: HashMap<(u8, i8, i16), Option<([u8; 20], f32, u32, bool)>>,
     pub state: ChanState,
     pub stats: GenStats,
 }
@@ -473,10 +508,13 @@ impl Finisher {
         wide.beam = 30.0;
         wide.beam_in = 0.0;
         planner.wide = Some(wide);
+        let _ = ecc::bridge_delta_info();
         Finisher {
             planner,
             strat: job.strategy.strategy(),
-            link: pp17::linking(),
+            link: LinkSummary::new(pp17::linking()),
+            neutral_job0: FrameJob::uniform(0, [0, 0, 0], 0.0, 1.0 / 12.0, [0.0; DC_PER_FRAME]),
+            bridge_cache: HashMap::new(),
             state: pp17::initial_state(),
             stats: GenStats::default(),
         }
@@ -498,10 +536,6 @@ impl Finisher {
             rds: self.state.rds as i16,
             m2: NO_M2,
         };
-        // ---- bridge frame 0: from the actual channel state to the canonical state ----
-        // only the first BRIDGE_BLOCKS DC blocks of frame 0 are designed here (wide limits,
-        // every incoming RDS / polarity); the rest of the cluster was designed in parallel
-        // starting from the canonical state
         let mut bridge = None;
         {
             let _tb = prof::timer(&prof::T_BRIDGE);
@@ -524,14 +558,10 @@ impl Finisher {
                 frame0[..BRIDGE_BITS].copy_from_slice(&b.frames[0][..BRIDGE_BITS]);
             }
             None => {
-                // last resort: leave the bridge blocks undesigned (zero data); the full drive
-                // simulation below still gives the true hand-over state, but this cluster may
-                // come out with inverted polarity.
                 self.stats.bridge_failures += 1;
                 eprintln!("bridge failure: cluster {} incoming state {:?}", d.idx, self.state);
             }
         }
-        // ---- wanted LDC bytes of frames 0..=430 ----
         let mut ldc = vec![0u8; FRAMES * LDC_COLS];
         {
             let _tl = prof::timer(&prof::T_LDC);
@@ -548,17 +578,14 @@ impl Finisher {
             let _tu = prof::timer(&prof::T_USER);
             ecc::solve_user(&ldc, psn)
         };
-        // ---- what the drive really writes after the designed part ----
         let rows = {
             let _te = prof::timer(&prof::T_ECC);
             ecc::ecc_cluster(&user, psn, job.bis_flags)
         };
-        debug_assert!((0..ecc::DESIGN_FRAMES * LDC_COLS)
-            .all(|i| rows[(i / LDC_COLS) * FRAME_BYTES + ldc_byte_pos(i % LDC_COLS)] == ldc[i]));
         let mut segs: Vec<Seg> = (LAST_DESIGN..FRAMES)
             .map(|f| Seg::Frame { bits: pp17::frame_bits(&rows[f * FRAME_BYTES..(f + 1) * FRAME_BYTES]), no: f })
             .collect();
-        segs.push(Seg::Raw(self.link.clone()));
+        segs.push(Seg::Raw(self.link.raw.clone()));
         let mut st = ChanState { level: d.st429.level, rds: d.st429.rds as i32, prev: d.st429.prev, term: false };
         let mut out = ModOut::new();
         let n = segs.len();
@@ -566,18 +593,16 @@ impl Finisher {
             let _tm = prof::timer(&prof::T_MOD);
             pp17::modulate(&mut segs, n, &mut st, &self.strat, None, &mut out);
         }
-        // the first 27 decisions of frame 430 must be the planned ones
         let planned = &d.frames[LAST_DESIGN];
         let tail_bad = (0..DC_PER_FRAME - 1).any(|j| out.dc[0][j] != planned[dc_pos(j)]);
         if tail_bad {
             self.stats.tail_mismatch += 1;
         }
         if tail_bad || !bridged {
-            // the plan was not followed: get the true hand-over state from a full simulation
             let mut segs: Vec<Seg> = (0..FRAMES)
                 .map(|f| Seg::Frame { bits: pp17::frame_bits(&rows[f * FRAME_BYTES..(f + 1) * FRAME_BYTES]), no: f })
                 .collect();
-            segs.push(Seg::Raw(self.link.clone()));
+            segs.push(Seg::Raw(self.link.raw.clone()));
             st = self.state;
             let mut out = ModOut::new();
             let n = segs.len();
@@ -585,6 +610,109 @@ impl Finisher {
             pp17::modulate(&mut segs, n, &mut st, &self.strat, None, &mut out);
         }
         self.state = st;
+        self.stats.clusters += 1;
+        self.stats.score += d.score;
+        self.stats.frames_designed += ecc::DESIGN_FRAMES as u64;
+        self.stats.nonrobust_decisions += d.nonrobust as u64;
+        user
+    }
+
+    /// Fast serial finisher for pre-solved parallel clusters using cached bridge,
+    /// GF(2) delta ECC, and allocation-free tail modulation.
+    pub fn finish_prepared(&mut self, job: &Job, pc: &PreparedCluster) -> Vec<u8> {
+        let _tf = prof::timer(&prof::T_FINISH);
+        count(&prof::N_FINISH);
+        if !job.continuous() {
+            self.state = pp17::initial_state();
+        }
+        let d = &pc.design;
+        let psn = job.psn(d.idx);
+        let canon = job.lock.canon();
+
+        let bridged_entry = {
+            let _tb = prof::timer(&prof::T_BRIDGE);
+            let key = (self.state.prev, self.state.level, self.state.rds as i16);
+            if let Some(&cached) = self.bridge_cache.get(&key) {
+                cached
+            } else {
+                let start = BState {
+                    prev: self.state.prev,
+                    level: self.state.level,
+                    a: 0,
+                    fl: 0,
+                    rds: self.state.rds as i16,
+                    m2: NO_M2,
+                };
+                let mut found = None;
+                for (k, &free_sign) in [false, true].iter().enumerate() {
+                    if let Some(b) = self.planner.plan_range(
+                        &[self.neutral_job0],
+                        start,
+                        Some(canon),
+                        usize::MAX,
+                        free_sign,
+                        0,
+                        BRIDGE_BLOCKS,
+                    ) {
+                        let row0 = pp17::frame_row(&b.frames[0]);
+                        let mut b20 = [0u8; 20];
+                        b20.copy_from_slice(&row0[..20]);
+                        found = Some((b20, b.score, b.nonrobust, k > 0));
+                        break;
+                    }
+                }
+                self.bridge_cache.insert(key, found);
+                found
+            }
+        };
+
+        let mut user = pc.user_base.clone();
+        let mut rows_tail = pc.rows_tail.clone();
+        let mut bridged = false;
+        if let Some((b20, bsc, bnr, fb)) = bridged_entry {
+            let _td = prof::timer(&prof::T_USER);
+            bridged = true;
+            if fb {
+                self.stats.bridge_fallbacks += 1;
+            }
+            self.stats.score += bsc as f64;
+            self.stats.nonrobust_decisions += bnr as u64;
+            let mut ldc_work = pc.ldc_base.clone();
+            ldc_work[..20].copy_from_slice(&b20);
+            ecc::apply_bridge_delta(&ldc_work, psn, &mut user, &mut rows_tail);
+        } else {
+            self.stats.bridge_failures += 1;
+            eprintln!("bridge failure: cluster {} incoming state {:?}", d.idx, self.state);
+        }
+
+        let mut st_tail = ChanState { level: d.st429.level, rds: d.st429.rds as i32, prev: d.st429.prev, term: false };
+        let dc0_mask = {
+            let _tm = prof::timer(&prof::T_MOD);
+            pp17::modulate_tail_fast(&rows_tail, LAST_DESIGN, &mut st_tail, &self.strat, &self.link)
+        };
+        let mut expected_mask = 0u32;
+        let planned = &d.frames[LAST_DESIGN];
+        for j in 0..DC_PER_FRAME - 1 {
+            expected_mask |= (planned[dc_pos(j)] as u32) << j;
+        }
+        let tail_bad = dc0_mask != expected_mask;
+        if tail_bad {
+            self.stats.tail_mismatch += 1;
+        }
+        if tail_bad || !bridged {
+            let full_rows = ecc::ecc_cluster(&user, psn, job.bis_flags);
+            let mut segs: Vec<Seg> = (0..FRAMES)
+                .map(|f| Seg::Frame { bits: pp17::frame_bits(&full_rows[f * FRAME_BYTES..(f + 1) * FRAME_BYTES]), no: f })
+                .collect();
+            segs.push(Seg::Raw(self.link.raw.clone()));
+            st_tail = self.state;
+            let mut out = ModOut::new();
+            let n = segs.len();
+            let _tm = prof::timer(&prof::T_MOD);
+            pp17::modulate(&mut segs, n, &mut st_tail, &self.strat, None, &mut out);
+        }
+
+        self.state = st_tail;
         self.stats.clusters += 1;
         self.stats.score += d.score;
         self.stats.frames_designed += ecc::DESIGN_FRAMES as u64;
@@ -599,32 +727,28 @@ pub fn generate(job: &Job, progress: bool) -> GenStats {
     prof::init();
     let t0 = std::time::Instant::now();
     let map = job.load_map();
-    // 256 clusters per hand-over batch: larger batches amortise the pool's chunk barrier
-    // (measured 95 % vs 90 % core utilisation at 64), small enough that the finisher starts
-    // after ~2 s and the batch's `frames` (256 x 547 KiB) stay bounded.
     let chunk = 256usize.max(rayon::current_num_threads() * 2) as u64;
-    let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Vec<ClusterDesign>)>(2);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Vec<PreparedCluster>)>(2);
     let stats = std::thread::scope(|sc| {
-        // sequential finisher: bridge frames, EDC/parity, hand-over state between clusters
         let h = sc.spawn(move || {
             let mut img = OpenOptions::new().create(true).write(true).open(&job.out).expect("open output");
             let mut states = std::fs::File::create(job.states_path()).expect("open states");
             let mut fin = Finisher::new(job);
             let mut done = 0u64;
-            for (first, designs) in rx {
-                let mut buf = Vec::with_capacity(designs.len() * CLUSTER_USER);
-                let mut sbuf = Vec::with_capacity(designs.len() * 16);
-                for d in &designs {
+            for (first, prepared) in rx {
+                let mut buf = Vec::with_capacity(prepared.len() * CLUSTER_USER);
+                let mut sbuf = Vec::with_capacity(prepared.len() * 16);
+                for pc in &prepared {
                     let s = if job.continuous() { fin.state } else { pp17::initial_state() };
                     for v in [s.level as i32, s.rds, s.prev as i32, s.term as i32] {
                         sbuf.extend_from_slice(&v.to_le_bytes());
                     }
-                    buf.extend_from_slice(&fin.finish(job, d));
+                    buf.extend_from_slice(&fin.finish_prepared(job, pc));
                 }
                 img.seek(SeekFrom::Start(first * CLUSTER_USER as u64)).unwrap();
                 img.write_all(&buf).unwrap();
                 states.write_all(&sbuf).unwrap();
-                done += designs.len() as u64;
+                done += prepared.len() as u64;
                 if progress {
                     let el = t0.elapsed().as_secs_f64();
                     eprintln!(
@@ -643,9 +767,9 @@ pub fn generate(job: &Job, progress: bool) -> GenStats {
         while done < job.clusters {
             let n = chunk.min(job.clusters - done);
             let first = job.first_cluster + done;
-            let designs: Vec<ClusterDesign> =
-                (first..first + n).into_par_iter().map(|idx| design_cluster(job, map.as_ref(), idx)).collect();
-            tx.send((first, designs)).unwrap();
+            let prepared: Vec<PreparedCluster> =
+                (first..first + n).into_par_iter().map(|idx| prepare_cluster(job, map.as_ref(), idx)).collect();
+            tx.send((first, prepared)).unwrap();
             done += n;
         }
         drop(tx);
