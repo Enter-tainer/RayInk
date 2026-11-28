@@ -1,8 +1,18 @@
-# RayInk
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/rayink-banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/rayink-banner-light.svg" />
+    <img src="docs/assets/rayink-banner-light.svg" alt="RayInk" width="100%" />
+  </picture>
+</p>
 
-*用普通用户数据在标准蓝光光盘上刻绘全彩衍射光栅图案。*
+<p align="center">
+  <em>用普通用户数据在标准蓝光光盘上刻绘全彩衍射光栅图案。</em>
+</p>
 
-[English](README.md) | [简体中文](README_zh.md)
+<p align="center">
+  <a href="README.md">English</a> | <a href="README_zh.md">简体中文</a>
+</p>
 
 <p align="center">
   <img src="docs/assets/art_target.png" width="46%" alt="目标原图" />

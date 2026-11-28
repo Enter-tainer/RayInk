@@ -1,8 +1,18 @@
-# RayInk
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/rayink-banner-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/rayink-banner-light.svg" />
+    <img src="docs/assets/rayink-banner-light.svg" alt="RayInk" width="100%" />
+  </picture>
+</p>
 
-*Paint full-color diffraction artwork onto standard Blu-ray discs using ordinary user data.*
+<p align="center">
+  <em>Paint full-color diffraction artwork onto standard Blu-ray discs using ordinary user data.</em>
+</p>
 
-[English](README.md) | [简体中文](README_zh.md)
+<p align="center">
+  <a href="README.md">English</a> | <a href="README_zh.md">简体中文</a>
+</p>
 
 <p align="center">
   <img src="docs/assets/art_target.png" width="46%" alt="Target artwork" />
