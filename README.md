@@ -22,6 +22,13 @@
   <em>Left: target sRGB artwork. Right: independent full-disc burn simulation reconstructed solely from the generated raw user-data image (BD-RE, 369,568 clusters).</em>
 </p>
 
+<p align="center">
+  <img src="docs/assets/art_photo.jpg" width="72%" alt="Real photograph of a physically burned BD-RE disc" />
+</p>
+<p align="center">
+  <em>Real photograph of the physically burned BD-RE disc showing the two opposite bright diffraction sectors visible at a fixed viewing angle.</em>
+</p>
+
 RayInk synthesizes a standard Blu-ray user-data image (64 KiB per cluster, starting at LBA 0) so that when an ordinary BD-R / BD-RE writer applies the standard Blu-ray channel pipeline—EDC, scrambling, LDC/BIS Reed-Solomon ECC, interleaving, frame sync, greedy DC control, 17PP modulation, and NRZI—the resulting marks form phase-controlled tangential diffraction gratings. Different grating periods diffract red, green, blue, and UV-dark light at the same viewing angle, reproducing full-color sRGB images via track-by-track area mixing.
 
 ---
