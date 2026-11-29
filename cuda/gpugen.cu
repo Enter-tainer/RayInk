@@ -1058,12 +1058,19 @@ __global__ void __launch_bounds__(128, 3) precompute_suffix_kernel(int total_sta
         uint32_t nc = sm.n_cands;
         if (nc > MAX_DIRECT_CANDS) nc = MAX_DIRECT_CANDS;
         uint32_t nk = (nc < (uint32_t)K_SUF) ? nc : (uint32_t)K_SUF;
+        // Order by (score desc, end state asc): sm.cands is filled with atomicAdd, so its index
+        // order is racy, and the suffix slot index `ki` is later packed into the tie-breaker of
+        // the mid-prefix merge -- a tie here would make the output depend on the race.
         for (uint32_t r = 0; r < nk; r++) {
             uint32_t bp = r;
             float bv = sm.cands[r].score;
+            uint32_t bs = sm.cands[r].st;
             for (uint32_t p = r + 1; p < nc; p++) {
-                if (sm.cands[p].score > bv) {
-                    bv = sm.cands[p].score;
+                float vv = sm.cands[p].score;
+                uint32_t sv = sm.cands[p].st;
+                if (vv > bv || (vv == bv && sv < bs)) {
+                    bv = vv;
+                    bs = sv;
                     bp = p;
                 }
             }

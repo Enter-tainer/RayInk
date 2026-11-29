@@ -317,15 +317,22 @@ fn main() {
                 s_dqs.push(dq as f32);
             }
         }
-        for e in &entries {
+        // `entries` comes out of a sharded HashMap filled by a parallel warmup, so its order is
+        // not stable; sort the extra period bins so the same 16 are chosen on every run.
+        let mut extra: Vec<i32> = entries
+            .iter()
+            .map(|e| e.dbin)
+            .filter(|d| !s_dbins.contains(d))
+            .collect();
+        extra.sort_unstable();
+        extra.dedup();
+        for dbin in extra {
             if s_dbins.len() >= 16 {
                 break;
             }
-            if !s_dbins.contains(&e.dbin) {
-                let (_, dq) = plan::phase_bin((e.dbin as f64 * 5e-4).exp());
-                s_dbins.push(e.dbin);
-                s_dqs.push(dq as f32);
-            }
+            let (_, dq) = plan::phase_bin((dbin as f64 * 5e-4).exp());
+            s_dbins.push(dbin);
+            s_dqs.push(dq as f32);
         }
         unsafe {
             let rc = build_fn(s_dbins.len() as i32, s_dbins.as_ptr(), s_dqs.as_ptr());
