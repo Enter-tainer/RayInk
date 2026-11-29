@@ -418,7 +418,8 @@ __global__ void __launch_bounds__(128, 3) memo_span_kernel(
         }
         float thresh = unorder_f32(best_ord) - beam;
 
-        // Compact passing slots
+        // Compact passing slots. The order written here is racy (atomicCAS insertion order),
+        // so nothing downstream may depend on it.
         for (int s = lane; s < MEMO_WARP_SLOTS; s += 32) {
             uint64_t val = wv[s];
             if (wk[s] != EMPTY_KEY && val != 0ULL) {
@@ -435,71 +436,88 @@ __global__ void __launch_bounds__(128, 3) memo_span_kernel(
         __syncwarp();
 
         uint32_t npass = s_npass[warp_in_blk];
-        if (npass > (uint32_t)MEMO_MAX_TRANS) npass = MEMO_MAX_TRANS;
+        if (npass > (uint32_t)MEMO_MAX_TRANS) npass = (uint32_t)MEMO_MAX_TRANS;
         uint32_t out_n = (npass <= (uint32_t)keep) ? npass : (uint32_t)keep;
 
         size_t bi = (size_t)(b - B_FIRST);
         size_t a_base = (bi * (size_t)n_clusters + (size_t)c) * MAX_KEEP;
 
-        if (npass <= (uint32_t)keep) {
-            if (lane < (int)out_n) {
+        // Deterministic emission: order by (score desc, end state asc) so the outgoing beam is a
+        // pure function of the candidate set. Emitting in slot order made two identical runs
+        // produce different codewords (ties resolved by race order).
+        if (npass <= 32u) {
+            // Fast path: one candidate per lane, rank = how many candidates beat it.
+            float my_v = (lane < (int)npass) ? s_cand_sc[warp_in_blk][lane] : -1e30f;
+            uint32_t my_e = (lane < (int)npass) ? wk[s_cand_slot[warp_in_blk][lane]] : 0xFFFFFFFFu;
+            uint32_t rank = 0u;
+            for (int j = 0; j < 32; j++) {
+                float o_v = __shfl_sync(0xFFFFFFFFu, my_v, j);
+                uint32_t o_e = __shfl_sync(0xFFFFFFFFu, my_e, j);
+                if (o_v > my_v || (o_v == my_v && o_e < my_e)) rank++;
+            }
+            if (lane < (int)npass && rank < (uint32_t)keep) {
                 uint16_t sl = s_cand_slot[warp_in_blk][lane];
                 uint64_t val = wv[sl];
                 uint32_t tid = (uint32_t)val;
                 uint32_t from_i = tid >> 4;
                 uint32_t ti = tid & 0xFu;
                 MemoTrans tr = memo_trans[s_lane_off[warp_in_blk][from_i] + ti];
-                uint32_t st_end = wk[sl];
-                float sc_end = s_cand_sc[warp_in_blk][lane];
-                cur_st[c * MAX_KEEP + lane] = st_end;
-                cur_sc[c * MAX_KEEP + lane] = sc_end;
                 uint64_t bits46 = tr.bits_fail & ((1ULL << 46) - 1ULL);
                 uint64_t fail8 = (tr.bits_fail >> 48) & 0xFFULL;
-                arena[a_base + lane] = bits46 | ((uint64_t)from_i << 46) | (fail8 << 54);
+                cur_st[c * MAX_KEEP + rank] = my_e;
+                cur_sc[c * MAX_KEEP + rank] = my_v;
+                arena[a_base + rank] = bits46 | ((uint64_t)from_i << 46) | (fail8 << 54);
                 if (b == 429 * DC_PER_FRAME + (DC_PER_FRAME - 1)) {
-                    st429_cands[c * MAX_KEEP + lane] = st_end;
+                    st429_cands[c * MAX_KEEP + rank] = my_e;
                 }
             }
-        } else {
-            // Select top `keep` iteratively across the warp
-            for (int r = 0; r < keep; r++) {
-                float best_r = -1e30f;
-                int best_k = -1;
-                for (int k = lane; k < (int)npass; k += 32) {
-                    float v = s_cand_sc[warp_in_blk][k];
-                    if (v > best_r) {
-                        best_r = v;
-                        best_k = k;
-                    }
+            __syncwarp();
+            if (lane == 0) cur_len[c] = out_n;
+            clen = out_n;
+            __syncwarp();
+            continue;
+        }
+        for (uint32_t r = 0; r < out_n; r++) {
+            float b_r = -1e30f;
+            uint32_t b_e = 0xFFFFFFFFu;
+            int b_k = -1;
+            for (uint32_t k = lane; k < npass; k += 32) {
+                float v = s_cand_sc[warp_in_blk][k];
+                uint32_t e = wk[s_cand_slot[warp_in_blk][k]];
+                if (v > b_r || (v == b_r && e < b_e)) {
+                    b_r = v;
+                    b_e = e;
+                    b_k = (int)k;
                 }
-                for (int off = 16; off > 0; off >>= 1) {
-                    float o_sc = __shfl_xor_sync(0xFFFFFFFFu, best_r, off);
-                    int o_k = __shfl_xor_sync(0xFFFFFFFFu, best_k, off);
-                    if (o_sc > best_r || (o_sc == best_r && o_k >= 0 && (best_k < 0 || o_k < best_k))) {
-                        best_r = o_sc;
-                        best_k = o_k;
-                    }
-                }
-                if (lane == 0) {
-                    s_cand_sc[warp_in_blk][best_k] = -1e31f;
-                    uint16_t sl = s_cand_slot[warp_in_blk][best_k];
-                    uint64_t val = wv[sl];
-                    uint32_t tid = (uint32_t)val;
-                    uint32_t from_i = tid >> 4;
-                    uint32_t ti = tid & 0xFu;
-                    MemoTrans tr = memo_trans[s_lane_off[warp_in_blk][from_i] + ti];
-                    uint32_t st_end = wk[sl];
-                    cur_st[c * MAX_KEEP + r] = st_end;
-                    cur_sc[c * MAX_KEEP + r] = best_r;
-                    uint64_t bits46 = tr.bits_fail & ((1ULL << 46) - 1ULL);
-                    uint64_t fail8 = (tr.bits_fail >> 48) & 0xFFULL;
-                    arena[a_base + r] = bits46 | ((uint64_t)from_i << 46) | (fail8 << 54);
-                    if (b == 429 * DC_PER_FRAME + (DC_PER_FRAME - 1)) {
-                        st429_cands[c * MAX_KEEP + r] = st_end;
-                    }
-                }
-                __syncwarp();
             }
+            for (int off = 16; off > 0; off >>= 1) {
+                float o_sc = __shfl_xor_sync(0xFFFFFFFFu, b_r, off);
+                uint32_t o_e = __shfl_xor_sync(0xFFFFFFFFu, b_e, off);
+                int o_k = __shfl_xor_sync(0xFFFFFFFFu, b_k, off);
+                if (o_sc > b_r || (o_sc == b_r && o_e < b_e)) {
+                    b_r = o_sc;
+                    b_e = o_e;
+                    b_k = o_k;
+                }
+            }
+            if (lane == 0 && b_k >= 0) {
+                s_cand_sc[warp_in_blk][b_k] = -1e31f;
+                uint16_t sl = s_cand_slot[warp_in_blk][b_k];
+                uint64_t val = wv[sl];
+                uint32_t tid = (uint32_t)val;
+                uint32_t from_i = tid >> 4;
+                uint32_t ti = tid & 0xFu;
+                MemoTrans tr = memo_trans[s_lane_off[warp_in_blk][from_i] + ti];
+                uint64_t bits46 = tr.bits_fail & ((1ULL << 46) - 1ULL);
+                uint64_t fail8 = (tr.bits_fail >> 48) & 0xFFULL;
+                cur_st[c * MAX_KEEP + r] = b_e;
+                cur_sc[c * MAX_KEEP + r] = b_r;
+                arena[a_base + r] = bits46 | ((uint64_t)from_i << 46) | (fail8 << 54);
+                if (b == 429 * DC_PER_FRAME + (DC_PER_FRAME - 1)) {
+                    st429_cands[c * MAX_KEEP + r] = b_e;
+                }
+            }
+            __syncwarp();
         }
         if (lane == 0) cur_len[c] = out_n;
         clen = out_n;
@@ -1330,24 +1348,28 @@ __global__ void __launch_bounds__(128, 3) direct_bis_kernel(
                         if (t == 0) {
                             uint32_t nm = sm.n_cands;
                             if (nm > MAX_DIRECT_CANDS) nm = MAX_DIRECT_CANDS;
-                            if (nm > (uint32_t)MAX_MID_PREF) {
-                                int slot_l = suf_L & 3;
-                                for (uint32_t r = 0; r < (uint32_t)MAX_MID_PREF; r++) {
-                                    uint32_t bp_i = r;
-                                    float bv = sm.ring[slot_l][sm.pass_idx[r]];
-                                    for (uint32_t p = r + 1; p < nm; p++) {
-                                        float v = sm.ring[slot_l][sm.pass_idx[p]];
-                                        if (v > bv) {
-                                            bv = v;
-                                            bp_i = p;
-                                        }
+                            // Order by (score desc, mid state asc) before truncating to
+                            // MAX_MID_PREF: pass_idx was filled with atomicAdd, so its index
+                            // order is racy and must not pick between equal-scoring mids.
+                            int slot_l = suf_L & 3;
+                            for (uint32_t r = 0; r < nm; r++) {
+                                uint32_t bp_i = r;
+                                float bv = sm.ring[slot_l][sm.pass_idx[r]];
+                                uint16_t bs = sm.pass_idx[r];
+                                for (uint32_t p = r + 1; p < nm; p++) {
+                                    float v = sm.ring[slot_l][sm.pass_idx[p]];
+                                    uint16_t sv = sm.pass_idx[p];
+                                    if (v > bv || (v == bv && sv < bs)) {
+                                        bv = v;
+                                        bs = sv;
+                                        bp_i = p;
                                     }
-                                    uint16_t tmp_i = sm.pass_idx[r];
-                                    sm.pass_idx[r] = sm.pass_idx[bp_i];
-                                    sm.pass_idx[bp_i] = tmp_i;
                                 }
-                                nm = (uint32_t)MAX_MID_PREF;
+                                uint16_t tmp_i = sm.pass_idx[r];
+                                sm.pass_idx[r] = sm.pass_idx[bp_i];
+                                sm.pass_idx[bp_i] = tmp_i;
                             }
+                            if (nm > (uint32_t)MAX_MID_PREF) nm = (uint32_t)MAX_MID_PREF;
                             sm.n_pass = nm;
                         }
                         __syncthreads();
@@ -1580,7 +1602,9 @@ __global__ void __launch_bounds__(128, 3) direct_bis_kernel(
             __syncthreads();
         }
 
-        // Prune & keep top `keep`
+        // Prune & keep top `keep`, emitted in a canonical (score desc, end state asc) order:
+        // sm.cands is filled with atomicAdd, so its index order is racy and must not decide
+        // which of two equal-scoring candidates survives or where it lands.
         if (t == 0) {
             float b_post = -1e30f;
             for (int ci = 0; ci < (int)nc; ci++) b_post = fmaxf(b_post, sm.cands[ci].score);
@@ -1591,28 +1615,28 @@ __global__ void __launch_bounds__(128, 3) direct_bis_kernel(
                     sm.pass_idx[np++] = (uint16_t)ci;
                 }
             }
-            if (np > (uint32_t)keep) {
-                // Partial selection of top `keep`
-                for (int r = 0; r < keep; r++) {
-                    int best_p = r;
-                    float best_v = sm.cands[sm.pass_idx[r]].score;
-                    for (int p = r + 1; p < (int)np; p++) {
-                        float v = sm.cands[sm.pass_idx[p]].score;
-                        if (v > best_v) {
-                            best_v = v;
-                            best_p = p;
-                        }
+            uint32_t n_out = (np <= (uint32_t)keep) ? np : (uint32_t)keep;
+            for (uint32_t r = 0; r < n_out; r++) {
+                uint32_t best_p = r;
+                float best_v = sm.cands[sm.pass_idx[r]].score;
+                uint32_t best_st = sm.cands[sm.pass_idx[r]].st;
+                for (uint32_t p = r + 1; p < np; p++) {
+                    float v = sm.cands[sm.pass_idx[p]].score;
+                    uint32_t stv = sm.cands[sm.pass_idx[p]].st;
+                    if (v > best_v || (v == best_v && stv < best_st)) {
+                        best_v = v;
+                        best_st = stv;
+                        best_p = p;
                     }
-                    uint16_t tmp = sm.pass_idx[r];
-                    sm.pass_idx[r] = sm.pass_idx[best_p];
-                    sm.pass_idx[best_p] = tmp;
                 }
-                np = (uint32_t)keep;
+                uint16_t tmp = sm.pass_idx[r];
+                sm.pass_idx[r] = sm.pass_idx[best_p];
+                sm.pass_idx[best_p] = tmp;
             }
-            sm.n_pass = np;
+            sm.n_pass = n_out;
             size_t bi = (size_t)(b - B_FIRST);
             size_t a_base = (bi * (size_t)n_clusters + (size_t)c) * MAX_KEEP;
-            for (uint32_t r = 0; r < np; r++) {
+            for (uint32_t r = 0; r < n_out; r++) {
                 DirectCand dc = sm.cands[sm.pass_idx[r]];
                 sm.cur_st[r] = dc.st;
                 sm.cur_sc[r] = dc.score;
