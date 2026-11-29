@@ -54,6 +54,8 @@ counters!(
     N_DEND_PASS,
     N_REPAIR,
     N_MAXNEXT,
+    N_SPEC_HIT,
+    N_SPEC_MISS,
 );
 
 pub fn init() {
@@ -161,6 +163,15 @@ pub fn dump() {
         ms(&T_SCALL_DIRECT),
         n(&N_SCALL_DIRECT),
     );
+    let (spec_hit, spec_miss) = (n(&N_SPEC_HIT), n(&N_SPEC_MISS));
+    if spec_hit + spec_miss > 0 {
+        eprintln!(
+            "RAYINK_PROF parallel_finish hit {} miss {} ({:.1}% hit)",
+            spec_hit,
+            spec_miss,
+            100.0 * spec_hit as f64 / (spec_hit + spec_miss) as f64,
+        );
+    }
     eprintln!(
         "RAYINK_PROF work states {} layers {} cand {}  (per solve: {:.1} states, {:.1} layers, {:.1} cand)",
         n(&N_STATES),

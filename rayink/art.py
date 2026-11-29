@@ -251,7 +251,8 @@ def radius_of_cluster(geometry, n):
 
 def make_job(out, srgb_polar, mixer, palette, geometry, r_in, r_out, clusters, lba0_psn=DATA_ZONE_FIRST_PSN,
              zone_um=50.0, stripe_tracks=300, lock=None, strategy=None, link="continuous", track_jitter=0.0,
-             first_cluster=0, threads=0, gate_um=0.0, phase=None, color_blocks=0, dither_cells=0):
+             first_cluster=0, threads=0, gate_um=0.0, phase=None, color_blocks=0, dither_cells=0,
+             finish_mode="auto", finish_chain=0, batch_clusters=0):
     """Write `<out>.map` and return the job dict for the Rust core.
     `phase` (a complete phase model) takes precedence over zone_um / track_jitter."""
     nr, nt = srgb_polar.shape[:2]
@@ -267,6 +268,12 @@ def make_job(out, srgb_polar, mixer, palette, geometry, r_in, r_out, clusters, l
         job["color_blocks"] = int(color_blocks)
     if dither_cells:
         job["dither_cells"] = int(dither_cells)
+    if finish_mode and finish_mode != "auto":
+        job["finish_mode"] = finish_mode
+    if finish_chain:
+        job["finish_chain"] = int(finish_chain)
+    if batch_clusters:
+        job["batch_clusters"] = int(batch_clusters)
     if strategy:
         job["strategy"] = strategy
     json.dump(job, open(out + ".job.json", "w"), indent=1)
@@ -276,7 +283,7 @@ def make_job(out, srgb_polar, mixer, palette, geometry, r_in, r_out, clusters, l
 def make_cartesian_job(out, img, mixer, palette, geometry, r_in, r_out, clusters, lba0_psn=DATA_ZONE_FIRST_PSN,
                        r_fit=None, mirror=False, rotate_turns=0.0, cell_um=0.0, stripe_tracks=0, lock=None,
                        strategy=None, link="continuous", first_cluster=0, threads=0, gate_um=0.0, phase=None,
-                       color_blocks=0, dither_cells=0):
+                       color_blocks=0, dither_cells=0, finish_mode="auto", finish_chain=0, batch_clusters=0):
     """Write a Cartesian mixture map `<out>.map` directly from `img` (chunked for low RAM)
     and return `(job, (w, h))`.
 
@@ -312,6 +319,12 @@ def make_cartesian_job(out, img, mixer, palette, geometry, r_in, r_out, clusters
         job["color_blocks"] = int(color_blocks)
     if dither_cells:
         job["dither_cells"] = int(dither_cells)
+    if finish_mode and finish_mode != "auto":
+        job["finish_mode"] = finish_mode
+    if finish_chain:
+        job["finish_chain"] = int(finish_chain)
+    if batch_clusters:
+        job["batch_clusters"] = int(batch_clusters)
     if strategy:
         job["strategy"] = strategy
     json.dump(job, open(out + ".job.json", "w"), indent=1)

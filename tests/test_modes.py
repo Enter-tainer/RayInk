@@ -1,5 +1,6 @@
 """Generator options, end to end on a small multi-colour job: every mode must keep the
 hand-over chain intact, lock every colour and stay identical under the block-end drive variants."""
+import filecmp
 import os
 
 import numpy as np
@@ -8,6 +9,30 @@ from rayink import art, runner
 
 PALETTE = art.patterns_for(art.DEFAULT_K)          # R, G, B, dark
 OUT = "out/test_modes"
+
+
+def test_parallel_finishing_matches_ordered_finishing(tmp_path):
+    # Two complete speculative chains and a partial one, with the actual incoming
+    # state carried across both boundaries. Exercise the non-default drive strategy,
+    # both continuous and reset link modes, and opt-in bis_suffix without requiring
+    # high core counts.
+    def generate(link, finish_mode, bis_suffix=False):
+        path = tmp_path / f"{link}-{finish_mode}-{int(bis_suffix)}.img"
+        job = dict(geometry=runner.NOMINAL_GEOMETRY, palette=PALETTE, clusters=35,
+                   phase=dict(zone_um=50.0), lock=dict(g_m=3, beam_in=5.0, bis_suffix=bis_suffix),
+                   strategy=dict(criterion="peak", placeholder=1, tie=1),
+                   link=link, threads=4, finish_mode=finish_mode, finish_chain=16,
+                   batch_clusters=35, out=str(path))
+        stats = runner.generate(job, quiet=True)
+        del stats["seconds"]
+        return path, stats
+
+    for link, bis_suffix in (("continuous", False), ("reset", False), ("continuous", True)):
+        parallel, parallel_stats = generate(link, "parallel", bis_suffix)
+        ordered, ordered_stats = generate(link, "serial", bis_suffix)
+        assert filecmp.cmp(parallel, ordered, shallow=False)
+        assert filecmp.cmp(str(parallel) + ".states", str(ordered) + ".states", shallow=False)
+        assert parallel_stats == ordered_stats
 
 
 def _run(name, clusters=24, amp_min=0.58, **kw):

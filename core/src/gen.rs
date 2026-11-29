@@ -168,6 +168,15 @@ pub struct MapSpec {
     pub rotate_turns: f64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FinishMode {
+    #[default]
+    Auto,
+    Serial,
+    Parallel,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct Job {
     pub geometry: Geometry,
@@ -212,6 +221,15 @@ pub struct Job {
     pub states: Option<String>,
     #[serde(default)]
     pub threads: usize,
+    /// Cluster finishing pipeline: "auto" (default), "serial", or "parallel".
+    #[serde(default)]
+    pub finish_mode: FinishMode,
+    /// Clusters per speculative chain in parallel finishing (0 = auto).
+    #[serde(default)]
+    pub finish_chain: usize,
+    /// Clusters per design/finish hand-over batch (0 = auto).
+    #[serde(default)]
+    pub batch_clusters: usize,
     #[serde(default)]
     pub bis_flags: u8,
 }
@@ -474,10 +492,29 @@ pub fn prepare_cluster(job: &Job, map: Option<&MixMap>, idx: u64) -> PreparedClu
     };
     let rows_tail = {
         let _te = prof::timer(&prof::T_ECC);
-        let rows = ecc::ecc_cluster(&user_base, psn, job.bis_flags);
+        let rows = ecc::merge_rows(&ecc::ldc_cluster(&ecc::scrambled_stream(&user_base, psn)), &design.bis);
         rows[LAST_DESIGN * FRAME_BYTES..FRAMES * FRAME_BYTES].to_vec()
     };
     PreparedCluster { design, ldc_base, user_base, rows_tail }
+}
+
+struct FinishedCluster {
+    incoming: ChanState,
+    outgoing: ChanState,
+    user: Vec<u8>,
+    stats: GenStats,
+}
+
+impl GenStats {
+    fn include(&mut self, cluster: &GenStats) {
+        self.clusters += cluster.clusters;
+        self.frames_designed += cluster.frames_designed;
+        self.score += cluster.score;
+        self.nonrobust_decisions += cluster.nonrobust_decisions;
+        self.bridge_fallbacks += cluster.bridge_fallbacks;
+        self.bridge_failures += cluster.bridge_failures;
+        self.tail_mismatch += cluster.tail_mismatch;
+    }
 }
 
 pub type BridgeCache = HashMap<(u8, i8, i16, i32, u8), Option<([u8; 20], f32, u32, bool)>>;
@@ -569,6 +606,11 @@ impl Finisher {
             state: pp17::initial_state(),
             stats: GenStats::default(),
         }
+    }
+
+    fn reset(&mut self) {
+        self.state = pp17::initial_state();
+        self.stats = GenStats::default();
     }
 
     /// Returns the 65536 user bytes of the cluster and advances the channel state.
@@ -672,6 +714,10 @@ impl Finisher {
     /// Fast serial finisher for pre-solved parallel clusters using cached bridge,
     /// GF(2) delta ECC, and allocation-free tail modulation.
     pub fn finish_prepared(&mut self, job: &Job, pc: &PreparedCluster) -> Vec<u8> {
+        self.finish_prepared_inner(job, pc, true)
+    }
+
+    fn finish_prepared_inner(&mut self, job: &Job, pc: &PreparedCluster, log_failure: bool) -> Vec<u8> {
         let _tf = prof::timer(&prof::T_FINISH);
         count(&prof::N_FINISH);
         if !job.continuous() {
@@ -711,7 +757,9 @@ impl Finisher {
             ecc::apply_bridge_delta(&ldc_work, psn, &mut user, &mut rows_tail);
         } else {
             self.stats.bridge_failures += 1;
-            eprintln!("bridge failure: cluster {} incoming state {:?}", d.idx, self.state);
+            if log_failure {
+                eprintln!("bridge failure: cluster {} incoming state {:?}", d.idx, self.state);
+            }
         }
 
         let mut st_tail = ChanState { level: d.st429.level, rds: d.st429.rds as i32, prev: d.st429.prev, term: false };
@@ -729,7 +777,7 @@ impl Finisher {
             self.stats.tail_mismatch += 1;
         }
         if tail_bad || !bridged {
-            let full_rows = ecc::ecc_cluster(&user, psn, job.bis_flags);
+            let full_rows = ecc::merge_rows(&ecc::ldc_cluster(&ecc::scrambled_stream(&user, psn)), &d.bis);
             let mut segs: Vec<Seg> = (0..FRAMES)
                 .map(|f| Seg::Frame {
                     bits: pp17::frame_bits(&full_rows[f * FRAME_BYTES..(f + 1) * FRAME_BYTES]),
@@ -753,29 +801,111 @@ impl Finisher {
     }
 }
 
+const DEFAULT_FINISH_CHAIN: usize = 64;
+const AUTO_PARALLEL_MIN_THREADS: usize = 48;
+
+fn resolve_finish_chain(job: &Job, n_prepared: usize, threads: usize) -> Option<usize> {
+    let use_parallel = match job.finish_mode {
+        FinishMode::Serial => false,
+        FinishMode::Parallel => true,
+        FinishMode::Auto => threads >= AUTO_PARALLEL_MIN_THREADS,
+    };
+    if !use_parallel || threads < 2 {
+        return None;
+    }
+    let chain_len = if job.finish_chain > 0 {
+        job.finish_chain
+    } else if !job.continuous() {
+        (n_prepared / threads).max(1).min(DEFAULT_FINISH_CHAIN)
+    } else {
+        DEFAULT_FINISH_CHAIN
+    };
+    if n_prepared <= chain_len {
+        return None;
+    }
+    Some(chain_len)
+}
+
+/// Finish short chains independently. If the true state entering a chain differs,
+/// the writer recomputes its prefix until the states converge, or the chain ends.
+/// Neither the frequency of convergence nor any bound on RDS is assumed.
+fn finish_chains(job: &Job, prepared: &[PreparedCluster]) -> Vec<FinishedCluster> {
+    let Some(chain_len) = resolve_finish_chain(job, prepared.len(), rayon::current_num_threads()) else {
+        return Vec::new();
+    };
+    prepared
+        .par_chunks(chain_len)
+        .map_init(
+            || Finisher::new(job),
+            |fin, chain| {
+                fin.reset();
+                let mut results = Vec::with_capacity(chain.len());
+                for pc in chain {
+                    let incoming = if job.continuous() { fin.state } else { pp17::initial_state() };
+                    let user = fin.finish_prepared_inner(job, pc, false);
+                    results.push(FinishedCluster {
+                        incoming,
+                        outgoing: fin.state,
+                        user,
+                        stats: std::mem::take(&mut fin.stats),
+                    });
+                }
+                results
+            },
+        )
+        .collect::<Vec<_>>()
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
 /// Run a generation job. Writes the image (64 KiB per cluster) and `<out>.states`
 /// (per cluster: level, rds, prev, term as 4 x i32 LE = state at the start of frame 0).
 pub fn generate(job: &Job, progress: bool) -> GenStats {
     prof::init();
     let t0 = std::time::Instant::now();
     let map = job.load_map();
-    let chunk = 256usize.max(rayon::current_num_threads() * 2) as u64;
-    let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Vec<PreparedCluster>)>(2);
+    let chunk = if job.batch_clusters > 0 {
+        job.batch_clusters as u64
+    } else {
+        256usize.max(rayon::current_num_threads() * 2) as u64
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Vec<PreparedCluster>, Vec<FinishedCluster>)>(2);
     let stats = std::thread::scope(|sc| {
+        // One writer owns the true hand-over state and repairs mismatching candidates.
         let h = sc.spawn(move || {
             let mut img = OpenOptions::new().create(true).write(true).open(&job.out).expect("open output");
             let mut states = std::fs::File::create(job.states_path()).expect("open states");
             let mut fin = Finisher::new(job);
             let mut done = 0u64;
-            for (first, prepared) in rx {
+            for (first, prepared, candidates) in rx {
                 let mut buf = Vec::with_capacity(prepared.len() * CLUSTER_USER);
                 let mut sbuf = Vec::with_capacity(prepared.len() * 16);
+                let mut candidates = candidates.into_iter();
                 for pc in &prepared {
                     let s = if job.continuous() { fin.state } else { pp17::initial_state() };
                     for v in [s.level as i32, s.rds, s.prev as i32, s.term as i32] {
                         sbuf.extend_from_slice(&v.to_le_bytes());
                     }
-                    buf.extend_from_slice(&fin.finish_prepared(job, pc));
+                    let failures = fin.stats.bridge_failures;
+                    match candidates.next() {
+                        Some(hit) if hit.incoming == s => {
+                            count(&prof::N_SPEC_HIT);
+                            fin.state = hit.outgoing;
+                            fin.stats.include(&hit.stats);
+                            buf.extend_from_slice(&hit.user);
+                        }
+                        Some(_) => {
+                            count(&prof::N_SPEC_MISS);
+                            buf.extend_from_slice(&fin.finish_prepared_inner(job, pc, false));
+                        }
+                        None => {
+                            buf.extend_from_slice(&fin.finish_prepared_inner(job, pc, false));
+                        }
+                    }
+                    if fin.stats.bridge_failures != failures {
+                        eprintln!("bridge failure: cluster {} incoming state {:?}", pc.design.idx, s);
+                    }
                 }
                 img.seek(SeekFrom::Start(first * CLUSTER_USER as u64)).unwrap();
                 img.write_all(&buf).unwrap();
@@ -801,7 +931,8 @@ pub fn generate(job: &Job, progress: bool) -> GenStats {
             let first = job.first_cluster + done;
             let prepared: Vec<PreparedCluster> =
                 (first..first + n).into_par_iter().map(|idx| prepare_cluster(job, map.as_ref(), idx)).collect();
-            tx.send((first, prepared)).unwrap();
+            let candidates = finish_chains(job, &prepared);
+            tx.send((first, prepared, candidates)).unwrap();
             done += n;
         }
         drop(tx);

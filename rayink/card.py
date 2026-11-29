@@ -281,7 +281,8 @@ def layout(geo, lba0_psn, user_clusters, bands=None, r_in=None, r_out=None, min_
 
 def build(out, geo, lba0_psn, user_clusters, K=art.DEFAULT_K, wavelengths=art.DEFAULT_WAVELENGTHS,
           dark_period=art.DEFAULT_DARK_PERIOD, light="planck:6500", lock=None, workdir="out/cal", bands=None,
-          r_in=None, r_out=None, threads=0, verify=True, log=print, min_last_mm=1.0, scale=1.0, layout_only=False):
+          r_in=None, r_out=None, threads=0, verify=True, log=print, min_last_mm=1.0, scale=1.0, layout_only=False,
+          finish_mode="auto", finish_chain=0, batch_clusters=0):
     """Generate the card image `out` and `<out>.card.json` (`layout_only`: plan it, write nothing)."""
     lock = lock or art.default_lock()
     palette = art.patterns_for(K, wavelengths, dark_period, geo["cb_nm"])
@@ -336,6 +337,12 @@ def build(out, geo, lba0_psn, user_clusters, K=art.DEFAULT_K, wavelengths=art.DE
                             r_in_mm=0.0, r_out_mm=100.0),
                    stripe_tracks=300 if phase.get("mode", "aligned") == "aligned" else 0, threads=threads,
                    link=b["drive"].get("link", "continuous"))
+        if finish_mode and finish_mode != "auto":
+            job["finish_mode"] = finish_mode
+        if finish_chain:
+            job["finish_chain"] = int(finish_chain)
+        if batch_clusters:
+            job["batch_clusters"] = int(batch_clusters)
         if strategy:
             job["strategy"] = strategy
         b["job"] = job

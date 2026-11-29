@@ -732,16 +732,19 @@ pub fn linking() -> Vec<u8> {
 /// Channel state at the first frame of a recording: the drive starts the run-in of the
 /// first RUB from (level +1, RDS 0) and the run-in is plain channel bits.
 pub fn initial_state() -> ChanState {
-    let link = linking();
-    let run_in = &link[RUN_OUT_CBS..];
-    let mut st = ChanState::default();
-    for &c in run_in {
-        if c != 0 {
-            st.level = -st.level;
+    static INIT: std::sync::OnceLock<ChanState> = std::sync::OnceLock::new();
+    *INIT.get_or_init(|| {
+        let link = linking();
+        let run_in = &link[RUN_OUT_CBS..];
+        let mut st = ChanState::default();
+        for &c in run_in {
+            if c != 0 {
+                st.level = -st.level;
+            }
+            st.rds += st.level as i32;
         }
-        st.rds += st.level as i32;
-    }
-    st.prev = *run_in.last().unwrap();
-    st.term = false;
-    st
+        st.prev = *run_in.last().unwrap();
+        st.term = false;
+        st
+    })
 }

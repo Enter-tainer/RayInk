@@ -64,6 +64,12 @@ def add_common(ap):
     d.add_argument("--link", default="continuous", choices=["continuous", "reset"])
     ap.add_argument("--workdir", default="out/cal", help="cache directory for palette calibration")
     ap.add_argument("--threads", type=int, default=0)
+    ap.add_argument("--finish-mode", choices=["auto", "serial", "parallel"], default="auto",
+                    help="cluster finishing mode: auto (parallel on >=48 threads), serial, or parallel")
+    ap.add_argument("--finish-chain", type=int, default=0,
+                    help="clusters per speculative chain in parallel finishing (0 = auto)")
+    ap.add_argument("--batch-clusters", type=int, default=0,
+                    help="clusters per design/finish batch (0 = auto)")
 
 
 def disc_setup(a):
@@ -302,6 +308,7 @@ def cmd_generate(a):
             stripe_tracks=a.stripe_tracks, lock=lock, strategy=strategy, link=a.link,
             threads=a.threads, gate_um=a.gate_um, phase=phase_model(a),
             color_blocks=a.color_blocks, dither_cells=dither_cells,
+            finish_mode=a.finish_mode, finish_chain=a.finish_chain, batch_clusters=a.batch_clusters,
         )
         # lightweight polar target for `verify` comparison previews
         nr_t = min(max(int(np.ceil((r_out - r_in) / 0.1)), 64), 1024)
@@ -349,7 +356,8 @@ def cmd_generate(a):
         srgb[(rr < r_in) | (rr > r_out)] = 0.0
         job = art.make_job(a.out, srgb, mixer, palette, geo, g_in, g_out, clusters, lba0, stripe_tracks=a.stripe_tracks, lock=lock,
                            strategy=strategy, link=a.link, threads=a.threads, gate_um=a.gate_um, phase=phase_model(a),
-                           color_blocks=a.color_blocks, dither_cells=max(nt, 4096))
+                           color_blocks=a.color_blocks, dither_cells=max(nt, 4096),
+                           finish_mode=a.finish_mode, finish_chain=a.finish_chain, batch_clusters=a.batch_clusters)
     meta = dict(K=a.K, light=a.light, calibration=cal, cell_um=a.cell_um)
     json.dump(meta, open(a.out + ".meta.json", "w"), indent=1)
     np.save(a.out + ".target.npy", srgb.astype(np.float32))
@@ -392,7 +400,8 @@ def cmd_card(a):
     info = card.build(a.out, geo, lba0, user, K=a.K, wavelengths=wl, dark_period=a.dark_period, light=a.light,
                       lock=dict(g_m=a.gm, beam_in=5.0), workdir=a.workdir, bands=bands, r_in=a.r_in or None,
                       r_out=a.r_out or None, threads=a.threads, verify=not a.no_verify, scale=a.scale,
-                      layout_only=a.layout_only)
+                      layout_only=a.layout_only, finish_mode=a.finish_mode, finish_chain=a.finish_chain,
+                      batch_clusters=a.batch_clusters)
     _card_finish(a, info)
 
 
@@ -405,7 +414,8 @@ def cmd_calchart(a):
     info = card.build(a.out, geo, lba0, user, K=a.K, wavelengths=wl, dark_period=a.dark_period, light=a.light,
                       lock=dict(g_m=a.gm, beam_in=5.0), workdir=a.workdir, bands=card.cal_bands(),
                       r_in=a.r_in or None, r_out=a.r_out or None, threads=a.threads, verify=not a.no_verify,
-                      scale=a.scale, layout_only=a.layout_only)
+                      scale=a.scale, layout_only=a.layout_only, finish_mode=a.finish_mode,
+                      finish_chain=a.finish_chain, batch_clusters=a.batch_clusters)
     _card_finish(a, info)
 
 
