@@ -4,7 +4,9 @@
 
 use crate::consts::*;
 use crate::prof::{self, count};
-use crate::trellis::{CLASSMASK, CODES, DCW, DMASK_FREE, NCODES, WFIT_FREE, WORDS, W_BASE, W_CODE, W_END, W_HI, W_LO, C11};
+use crate::trellis::{
+    C11, CLASSMASK, CODES, DCW, DMASK_FREE, NCODES, WFIT_FREE, WORDS, W_BASE, W_CODE, W_END, W_HI, W_LO,
+};
 
 use std::sync::OnceLock;
 
@@ -195,7 +197,13 @@ fn compact_tables() -> &'static CompactTables {
         let mut raw_to_compact = [-1i8; 128];
         let mut compact_to_raw = [0u8; N_CLS_START];
         let mut idx = 0usize;
-        let mut add_cls = |raw_to_c: &mut [i8; 128], c_to_raw: &mut [u8; N_CLS_START], prev: usize, lv: usize, a: usize, need: usize, fl: usize| {
+        let mut add_cls = |raw_to_c: &mut [i8; 128],
+                           c_to_raw: &mut [u8; N_CLS_START],
+                           prev: usize,
+                           lv: usize,
+                           a: usize,
+                           need: usize,
+                           fl: usize| {
             let raw = prev | (lv << 1) | (a << 2) | (need << 4) | (fl << 5);
             raw_to_c[raw] = idx as i8;
             c_to_raw[idx] = raw as u8;
@@ -274,7 +282,11 @@ fn compact_tables() -> &'static CompactTables {
 #[inline(always)]
 fn r_min_p(p: usize, rmax: i32) -> i32 {
     let lo = -rmax;
-    if ((lo & 1) as usize) != p { lo + 1 } else { lo }
+    if ((lo & 1) as usize) != p {
+        lo + 1
+    } else {
+        lo
+    }
 }
 
 #[inline]
@@ -763,7 +775,8 @@ impl BlockSolver {
                 Some(ep) if ep != p => return false,
                 _ => {}
             }
-            let raw_cls = ((prev as usize) & 1) | (((level < 0) as usize) << 1) | ((a as usize) << 2) | ((fl as usize) << 5);
+            let raw_cls =
+                ((prev as usize) & 1) | (((level < 0) as usize) << 1) | ((a as usize) << 2) | ((fl as usize) << 5);
             let c_cls = ct.raw_to_compact[raw_cls];
             if c_cls < 0 {
                 return false;

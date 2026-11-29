@@ -37,36 +37,36 @@ extern "C" {
 
 type InitFn = unsafe extern "C" fn(i32, i32, i32, i32, i32, f32, f32, i32, i32) -> i32;
 type UploadMemoFn = unsafe extern "C" fn(
-    i32,           // n_entries
-    *const i32,    // dbin
-    *const u16,    // phi
-    *const u8,     // kind
-    *const i8,     // sig
-    *const u32,    // start
-    *const u32,    // trans_off
-    *const u8,     // trans_cnt
-    i32,           // n_trans
-    *const u32,    // t_end
-    *const f32,    // t_score
-    *const u64,    // t_bits
-    *const u8,     // t_fail
+    i32,        // n_entries
+    *const i32, // dbin
+    *const u16, // phi
+    *const u8,  // kind
+    *const i8,  // sig
+    *const u32, // start
+    *const u32, // trans_off
+    *const u8,  // trans_cnt
+    i32,        // n_trans
+    *const u32, // t_end
+    *const f32, // t_score
+    *const u64, // t_bits
+    *const u8,  // t_fail
 ) -> i32;
 type BuildSuffixTableFn = unsafe extern "C" fn(i32, *const i32, *const f32) -> i32;
 type DesignBatchFn = unsafe extern "C" fn(
-    i32,           // n_clusters
-    *const u8,     // bis_all
-    *const f32,    // phase_b_all
-    *const f32,    // dphase_all
-    *const i32,    // dbin_all
-    *const u16,    // phi_all
-    u32,           // canon_packed
-    i32,           // use_bis_suffix
-    *mut u8,       // ldc_out
-    *mut u32,      // st429_out
-    *mut u32,      // dc430_out
-    *mut u32,      // nonrobust_out
-    *mut f64,      // score_out
-    *mut f64,      // timings_ms_out
+    i32,        // n_clusters
+    *const u8,  // bis_all
+    *const f32, // phase_b_all
+    *const f32, // dphase_all
+    *const i32, // dbin_all
+    *const u16, // phi_all
+    u32,        // canon_packed
+    i32,        // use_bis_suffix
+    *mut u8,    // ldc_out
+    *mut u32,   // st429_out
+    *mut u32,   // dc430_out
+    *mut u32,   // nonrobust_out
+    *mut f64,   // score_out
+    *mut f64,   // timings_ms_out
 ) -> i32;
 
 struct GpuGenApi {
@@ -135,21 +135,21 @@ fn unpack_bstate(p: u32) -> BState {
 struct GpuBatchOut {
     first: u64,
     bn: usize,
-    ldc_all: Vec<u8>,       // [bn][431 * 152]
-    job0_all: Vec<FrameJob>,// [bn]
-    st429_all: Vec<u32>,    // [bn]
-    dc430_all: Vec<u32>,    // [bn]
-    nonrobust_all: Vec<u32>,// [bn]
-    score_all: Vec<f64>,    // [bn]
+    ldc_all: Vec<u8>,        // [bn][431 * 152]
+    job0_all: Vec<FrameJob>, // [bn]
+    st429_all: Vec<u32>,     // [bn]
+    dc430_all: Vec<u32>,     // [bn]
+    nonrobust_all: Vec<u32>, // [bn]
+    score_all: Vec<f64>,     // [bn]
 }
 
 struct EccBatch {
     first: u64,
     bn: usize,
-    ldc_all: Vec<u8>,       // [bn][431 * 152]
-    job0_all: Vec<FrameJob>,// [bn]
-    user_base_all: Vec<u8>, // [bn][65536]
-    rows_tail_all: Vec<u8>, // [bn][66 * 155] (frames 430..495)
+    ldc_all: Vec<u8>,        // [bn][431 * 152]
+    job0_all: Vec<FrameJob>, // [bn]
+    user_base_all: Vec<u8>,  // [bn][65536]
+    rows_tail_all: Vec<u8>,  // [bn][66 * 155] (frames 430..495)
     st429_all: Vec<u32>,
     dc430_all: Vec<u32>,
     nonrobust_all: Vec<u32>,
@@ -386,7 +386,8 @@ fn main() {
                             if step >= DC_PER_FRAME {
                                 let (_pat, p0, dp, boff) = j1.frame_target(m1.as_ref().as_ref(), idx, f);
                                 let (dbin, dq) = plan::phase_bin(dp);
-                                let mut blocks0 = [BlockTarget { phase_b: 0.0, dphase: 0.0, dbin: 0, dq: 0.0 }; DC_PER_FRAME];
+                                let mut blocks0 =
+                                    [BlockTarget { phase_b: 0.0, dphase: 0.0, dbin: 0, dq: 0.0 }; DC_PER_FRAME];
                                 for j in 0..DC_PER_FRAME {
                                     let pb = p0 + dp * (j * BLOCK_CBS) as f64 + boff[j] as f64;
                                     let phi = ((pb.rem_euclid(1.0) * nphi).round() as u32 % phi_bins) as u16;
@@ -405,7 +406,8 @@ fn main() {
                                 let (_pats, phbs, dphs) = j1.frame_block_targets(m1.as_ref().as_ref(), idx, f);
                                 let mut last_dp = f64::NAN;
                                 let mut last_bin = (0i32, 0.0f64);
-                                let mut blocks0 = [BlockTarget { phase_b: 0.0, dphase: 0.0, dbin: 0, dq: 0.0 }; DC_PER_FRAME];
+                                let mut blocks0 =
+                                    [BlockTarget { phase_b: 0.0, dphase: 0.0, dbin: 0, dq: 0.0 }; DC_PER_FRAME];
                                 for j in 0..DC_PER_FRAME {
                                     let dp = dphs[j];
                                     if dp != last_dp {
@@ -706,7 +708,10 @@ fn main() {
                 if tail_bad || !bridged {
                     let full_rows = ecc::ecc_cluster(&user, psn, job.bis_flags);
                     let mut segs: Vec<Seg> = (0..FRAMES)
-                        .map(|f| Seg::Frame { bits: pp17::frame_bits(&full_rows[f * FRAME_BYTES..(f + 1) * FRAME_BYTES]), no: f })
+                        .map(|f| Seg::Frame {
+                            bits: pp17::frame_bits(&full_rows[f * FRAME_BYTES..(f + 1) * FRAME_BYTES]),
+                            no: f,
+                        })
                         .collect();
                     segs.push(Seg::Raw(link.raw.clone()));
                     st_tail = state;

@@ -143,12 +143,7 @@ pub fn dump() {
         n(&N_DEND),
     );
     eprintln!("RAYINK_PROF direct end-loop {:.1} ms, repairs {:.1} ms", ms(&T_DEND), ms(&T_DREP));
-    eprintln!(
-        "RAYINK_PROF ends {} pass {} repairs {}",
-        n(&N_DEND),
-        n(&N_DEND_PASS),
-        n(&N_REPAIR)
-    );
+    eprintln!("RAYINK_PROF ends {} pass {} repairs {}", n(&N_DEND), n(&N_DEND_PASS), n(&N_REPAIR));
     eprintln!("RAYINK_PROF max boundary set before prune {}", n(&N_MAXNEXT));
     eprintln!(
         "RAYINK_PROF verify enc {:.1} ms ({}), measure {:.1} ms, variants {:.1} ms ({}), ecc-in-enc {:.1} ms",

@@ -34,23 +34,23 @@ extern "C" {
 type AccResetFn = unsafe extern "C" fn(i32, i32, i32) -> i32;
 type AccFinishFn = unsafe extern "C" fn(i32, i32, i32, *mut f32, *mut f32) -> i32;
 type BatchFn = unsafe extern "C" fn(
-    i32,           // n
-    i32,           // step
-    i32,           // k_pal
-    i32,           // strat_code
-    *const u8,     // rows
-    *const u8,     // states
-    *const f32,    // phb
-    *const f32,    // dp
-    *const u32,    // pat_cell
-    *const i32,    // vlist
-    i32,           // nv
-    *mut f32,      // pat_f32_out
-    *mut u32,      // pat_u32_out
-    *mut i32,      // rds
-    *mut u64,      // hist
-    *mut i32,      // end
-    *mut u64,      // vardiff
+    i32,        // n
+    i32,        // step
+    i32,        // k_pal
+    i32,        // strat_code
+    *const u8,  // rows
+    *const u8,  // states
+    *const f32, // phb
+    *const f32, // dp
+    *const u32, // pat_cell
+    *const i32, // vlist
+    i32,        // nv
+    *mut f32,   // pat_f32_out
+    *mut u32,   // pat_u32_out
+    *mut i32,   // rds
+    *mut u64,   // hist
+    *mut i32,   // end
+    *mut u64,   // vardiff
 ) -> i32;
 
 struct GpuApi {
@@ -204,14 +204,7 @@ fn prepare(
             let st = read_state(hints, done + i).expect("state");
             let r = (st.rds as u32).to_le_bytes();
             let do_var = if ve > 0 && ((done + i) % ve == 0) { 1u8 } else { 0u8 };
-            (
-                rows,
-                [st.level as u8, st.prev, st.term as u8, 0, r[0], r[1], r[2], r[3]],
-                phb,
-                dp,
-                pat_cell,
-                do_var,
-            )
+            (rows, [st.level as u8, st.prev, st.term as u8, 0, r[0], r[1], r[2], r[3]], phb, dp, pat_cell, do_var)
         })
         .collect();
     let mut rows = Vec::with_capacity(bn as usize * FRAMES * FRAME_BYTES);
@@ -457,7 +450,11 @@ fn main() {
             amp_coherent: if nb > 0.0 { (sum_a[p].0.powi(2) + sum_a[p].1.powi(2)).sqrt() / nb } else { 0.0 },
             amp_frame: if nb > 0.0 { sum_abs[p] / nb } else { 0.0 },
             eff_vs_binary_bound: if sum_bound[p] > 0.0 { sum_re[p] / sum_bound[p] } else { 0.0 },
-            amp_coherent_all: if nba > 0.0 { (sum_a_all[p].0.powi(2) + sum_a_all[p].1.powi(2)).sqrt() / nba } else { 0.0 },
+            amp_coherent_all: if nba > 0.0 {
+                (sum_a_all[p].0.powi(2) + sum_a_all[p].1.powi(2)).sqrt() / nba
+            } else {
+                0.0
+            },
         });
     }
     if as_json {
@@ -487,11 +484,7 @@ fn main() {
             "  variant clusters {}  designed bits/run {}  per-variant {:?}",
             variant_clusters, designed_bits, variant_diff
         );
-        println!(
-            "  worst variant differs in {} bits ({:.2e})",
-            worst,
-            worst as f64 / designed_bits.max(1) as f64
-        );
+        println!("  worst variant differs in {} bits ({:.2e})", worst, worst as f64 / designed_bits.max(1) as f64);
         println!("  hist {:?}", hist);
     }
 }

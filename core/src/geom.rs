@@ -285,17 +285,8 @@ pub fn block_offsets(pm: &PhaseModel, pat: &Pattern, x0: f64) -> [f32; DC_PER_FR
 
 /// Spatial layout of a mixture map.
 pub enum MapLayout {
-    Polar {
-        nr: usize,
-        nt: usize,
-    },
-    Cartesian {
-        w: usize,
-        h: usize,
-        r_fit: f64,
-        mirror: bool,
-        rotate_turns: f64,
-    },
+    Polar { nr: usize, nt: usize },
+    Cartesian { w: usize, h: usize, r_fit: f64, mirror: bool, rotate_turns: f64 },
 }
 
 /// Mixture map: weights (u8) of every palette entry on a polar or Cartesian grid.

@@ -164,7 +164,8 @@ const fn build_w_code() -> [[u8; 13]; 2] {
 }
 
 /// [prev*2 + level][word]: RDS change bounds inside the word (level 0 = +1, 1 = -1)
-pub(crate) const W_LO: [[i32; 13]; 4] = build_w_bounds(false);pub(crate) const W_HI: [[i32; 13]; 4] = build_w_bounds(true);
+pub(crate) const W_LO: [[i32; 13]; 4] = build_w_bounds(false);
+pub(crate) const W_HI: [[i32; 13]; 4] = build_w_bounds(true);
 pub(crate) const W_END: [[i32; 13]; 4] = build_w_end();
 /// [prev*2 + level][a][word]: non-RDS bits of the successor state
 pub(crate) const W_BASE: [[[u32; 13]; 4]; 4] = build_w_base();

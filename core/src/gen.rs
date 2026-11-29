@@ -224,27 +224,14 @@ impl Job {
             let (layout, expected) = if m.kind == "cartesian" {
                 let r_fit = if m.r_fit_mm > 0.0 { m.r_fit_mm } else { m.r_out_mm };
                 (
-                    MapLayout::Cartesian {
-                        w: m.w,
-                        h: m.h,
-                        r_fit,
-                        mirror: m.mirror,
-                        rotate_turns: m.rotate_turns,
-                    },
+                    MapLayout::Cartesian { w: m.w, h: m.h, r_fit, mirror: m.mirror, rotate_turns: m.rotate_turns },
                     m.w * m.h * self.palette.len(),
                 )
             } else {
                 (MapLayout::Polar { nr: m.nr, nt: m.nt }, m.nr * m.nt * self.palette.len())
             };
             assert_eq!(data.len(), expected, "map size mismatch");
-            MixMap {
-                layout,
-                k: self.palette.len(),
-                r_in: m.r_in_mm,
-                r_out: m.r_out_mm,
-                data,
-                fallback: self.fallback,
-            }
+            MixMap { layout, k: self.palette.len(), r_in: m.r_in_mm, r_out: m.r_out_mm, data, fallback: self.fallback }
         })
     }
     pub fn states_path(&self) -> String {
@@ -604,7 +591,8 @@ impl Finisher {
         {
             let _tb = prof::timer(&prof::T_BRIDGE);
             for (k, &free_sign) in [false, true].iter().enumerate() {
-                bridge = self.planner.plan_range(&[d.job0], start, Some(canon), usize::MAX, free_sign, 0, BRIDGE_BLOCKS);
+                bridge =
+                    self.planner.plan_range(&[d.job0], start, Some(canon), usize::MAX, free_sign, 0, BRIDGE_BLOCKS);
                 if bridge.is_some() {
                     if k > 0 {
                         self.stats.bridge_fallbacks += 1;
@@ -743,7 +731,10 @@ impl Finisher {
         if tail_bad || !bridged {
             let full_rows = ecc::ecc_cluster(&user, psn, job.bis_flags);
             let mut segs: Vec<Seg> = (0..FRAMES)
-                .map(|f| Seg::Frame { bits: pp17::frame_bits(&full_rows[f * FRAME_BYTES..(f + 1) * FRAME_BYTES]), no: f })
+                .map(|f| Seg::Frame {
+                    bits: pp17::frame_bits(&full_rows[f * FRAME_BYTES..(f + 1) * FRAME_BYTES]),
+                    no: f,
+                })
                 .collect();
             segs.push(Seg::Raw(self.link.raw.clone()));
             st_tail = self.state;

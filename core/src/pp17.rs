@@ -428,8 +428,7 @@ fn encode_word_id(b: &[u8; FRAME_IN_BITS], i: usize, prev: u8) -> (usize, usize,
         return (1, 2, false);
     }
     if b0 == 1 {
-        if r >= 6 && b[i + 2] == 0 && b[i + 3] == 1 && b[i + 4] == 1 && b[i + 5] == 1 && next_starts_010_arr(b, i + 6)
-        {
+        if r >= 6 && b[i + 2] == 0 && b[i + 3] == 1 && b[i + 4] == 1 && b[i + 5] == 1 && next_starts_010_arr(b, i + 6) {
             return (13, 6, false);
         }
         return (2 + prev as usize, 2, false);

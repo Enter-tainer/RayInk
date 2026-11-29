@@ -5,7 +5,7 @@
 //! file.  `blkbench <file> [repeat]` replays them single-threaded, which makes solver
 //! changes measurable without the noise of the full pipeline.
 
-use crate::block::{BlockSpec, BState};
+use crate::block::{BState, BlockSpec};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::sync::{Mutex, OnceLock};
@@ -170,14 +170,7 @@ pub fn read_specs(path: &str) -> Vec<OwnedSpec> {
         v
     };
     let rd_state = |p: &mut usize| -> BState {
-        let s = BState {
-            prev: data[*p],
-            level: data[*p + 1] as i8,
-            a: data[*p + 2],
-            fl: data[*p + 3],
-            rds: 0,
-            m2: 0,
-        };
+        let s = BState { prev: data[*p], level: data[*p + 1] as i8, a: data[*p + 2], fl: data[*p + 3], rds: 0, m2: 0 };
         *p += 4;
         let rds = rd_i16(p);
         let m2 = rd_i16(p);

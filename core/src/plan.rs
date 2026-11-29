@@ -797,13 +797,8 @@ impl Planner {
                         let l_split = BIS_SPLIT_L[sk];
                         let nphi = lp.phi_bins as f64;
                         let phi = ((phase_b.rem_euclid(1.0) * nphi).round() as u32 % lp.phi_bins) as u16;
-                        let suf_key = SufKey {
-                            dbin: bt.dbin,
-                            phi,
-                            sk: sk as u8,
-                            sig: sig as i8,
-                            lp_sig: hash_lp_sig(lp),
-                        };
+                        let suf_key =
+                            SufKey { dbin: bt.dbin, phi, sk: sk as u8, sig: sig as i8, lp_sig: hash_lp_sig(lp) };
                         let suf_table = self.get_or_build_bis_suffix(lp, suf_key, bt.dq);
                         let mut mids = std::mem::take(&mut self.mids_buf);
                         let mid_thr_margin = (lp.beam + 6.0).max(12.0);
@@ -843,11 +838,8 @@ impl Planner {
                                     let suf = &suf_table.entries_for(mp.mid_st)[ki as usize];
                                     let bits = ((mp.bits_pre as u64) << suf_nbits) | suf.bits_suf;
                                     let sst = cur[mp.sidx as usize].st;
-                                    let fail = if sst.m2 == NO_M2 {
-                                        0
-                                    } else {
-                                        combined_fail_mask(sst.m2 as i32, mp, suf)
-                                    };
+                                    let fail =
+                                        if sst.m2 == NO_M2 { 0 } else { combined_fail_mask(sst.m2 as i32, mp, suf) };
                                     if fail == 0 {
                                         b_clean = b_clean.max(tot_sc);
                                     } else if lp.repair {
@@ -925,13 +917,7 @@ impl Planner {
                                 if fail_mask(m2, p) == 0 {
                                     let sc = self.solver.ends[0].score;
                                     b_clean = b_clean.max(sc);
-                                    cand[ci] = Node {
-                                        st: est,
-                                        score: sc,
-                                        from: cand[ci].from,
-                                        bits: p.bits,
-                                        fail: 0,
-                                    };
+                                    cand[ci] = Node { st: est, score: sc, from: cand[ci].from, bits: p.bits, fail: 0 };
                                     break;
                                 }
                             }
