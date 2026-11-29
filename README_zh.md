@@ -42,7 +42,7 @@ RayInk 给定目标图片与光盘几何参数，生成一份标准蓝光**用�
 - **高性能 Rust 引擎 + 可选 CUDA 加速**：
   - 25 GB 整盘生成（381,856 簇）：16 核 CPU 无损约 **45–53 分钟**（常驻内存约 350 MB，开启 `--bis-suffix` 稳态可提速 **~2.7×**），启用可选 CUDA 生成（`--gpu`，可附加 `--gpu-bis-suffix`）稳态可提速 **~3.1×–4.7×**。
   - 独立整盘验收模拟器（仅读最终用户数据镜像）：CPU 约 **18.1 分钟**，启用可选 CUDA 加速约 **4.2 分钟（4.3×）**。
-- **诊断与微调辅助工具**：内置径向诊断测试卡（`rayink card`）、基于 DiscImageStudio 几何预设的扭转微调（`rayink twist`）以及 RAW 校色色卡（`rayink calchart` + `tools/fit_profile.py`）。
+- **诊断与微调辅助工具**：内置径向诊断测试卡（`rayink card`）、基于 [DiscImageStudio](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio) 几何校准结果的残余扭转微调（`rayink twist`）以及 RAW 校色色卡（`rayink calchart` + `tools/fit_profile.py`）。
 
 ---
 
@@ -52,7 +52,8 @@ RayInk 给定目标图片与光盘几何参数，生成一份标准蓝光**用�
 
 - **Rust** 工具链（`cargo`，stable）
 - **Python 3.10+**（`numpy`、`pillow`）
-- *（可选）* NVIDIA CUDA Toolkit（`nvcc`），用于 GPU 加速验收
+- **[DiscImageStudio](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio)** — **必需**，用于对目标盘片批次做螺旋线几何校准（也可用于 BD-RE 裸写刻录）
+- *（可选）* NVIDIA CUDA Toolkit（`nvcc`），用于 GPU 加速生成与验收
 
 ### 1. 构建与安装
 
@@ -68,25 +69,45 @@ pip install -e ".[dev]"
 
 在 Linux/macOS 上也可直接使用 `make venv build`。
 
-### 2. 预览并生成用户数据镜像
+### 2. 使用 DiscImageStudio 完成盘片几何校准（生成二维图案前必做）
+
+RayInk 本身**不提供**独立的完整螺旋线几何校准流程。请勿使用 RayInk 的标称默认参数或直接套用其他盘片批次的示例参数来生成二维图案——二维构图对螺旋线几何极度敏感（`r₀` 偏差仅 `1 µm` 就会令外圈扭转约 1.8 圈）。
+
+1. 先使用 **[DiscImageStudio](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio)** 对你的目标盘片批次完成几何校准（或为其对应压模/批次选择并核验匹配的预设）。
+2. 从 DiscImageStudio 获取校准后的几何参数：
+   - `innerRadiusMm`、`outerRadiusMm`、`totalSectors`
+   - *（可选）* 三次道间距多项式系数：`pitchLinear`、`pitchQuadratic`、`pitchCubic`
+3. 将其按 `<IN>,<OUT>,<SECTORS>`（或 `<IN>,<OUT>,<SECTORS>,<C1>,<C2>,<C3>`）格式传给 RayInk 的 `--inner-outer` 参数。
+
+完整的校准与盘片布局说明请阅读 [`docs/burning-guide.md`](docs/burning-guide.md)。
+
+### 3. 指定几何参数预览并生成镜像
+
+在预览与生成二维图案时，请显式传入第 2 步校准得到的 `--inner-outer` 几何参数及对应的 `--media`（`bd-r` 或 `bd-re`）：
 
 ```bash
-# 查看并校准默认调色板
+# （可选）查看并校准默认调色板
 rayink palette
 
 # 生成前快速预览：构图裁切、黑位/色域预测、固定视角扇区色散与整数簇暗弧参考线
-rayink preview --image pic.png --out out/preview.png --media bd-re \
-    --inner-outer 24.6025323062103,58.246001370414724,12219392
+rayink preview --image pic.png --out out/preview.png \
+    --media bd-re \
+    --inner-outer <IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>]
 
 # 生成 BD-R 整盘镜像（未格式化、无备用区，LBA 0 = PSN 0x100000）
-rayink generate --image pic.png --out out/art.img
+rayink generate --image pic.png --out out/art.img \
+    --media bd-r \
+    --inner-outer <IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>]
 
-# 生成 BD-RE 镜像（默认备用区，LBA 0 = PSN 0x120000），使用 DiscImageStudio 标定预设
-rayink generate --image pic.png --out out/art.img --media bd-re \
-    --inner-outer 24.6025323062103,58.246001370414724,12219392
+# 生成 BD-RE 镜像（默认备用区，LBA 0 = PSN 0x120000）
+rayink generate --image pic.png --out out/art.img \
+    --media bd-re \
+    --inner-outer <IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>]
 ```
 
-### 3. 验收与裸写刻盘
+请将 `<IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>]` 替换为你第 2 步实际校准出的参数（例如某个特定已标定批次的 `24.6025323062103,58.246001370414724,12219392`）。
+
+### 4. 验收与裸写刻盘
 
 ```bash
 # 独立模拟刻录并输出预览图 out/art.img.preview.png
@@ -116,7 +137,7 @@ rayink verify --job out/art.img.job.json --gpu
 
 ## 文档导航
 
-- [**实盘刻录与几何标定指南**](docs/burning-guide.md) — BD-R / BD-RE 裸写要求、DiscImageStudio 预设导入、`rayink twist` 扭转修正与观看建议。
+- [**实盘刻录与几何标定指南**](docs/burning-guide.md) — [DiscImageStudio](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio) 几何校准前置流程、指定 `--inner-outer` 生成镜像、BD-R / BD-RE 裸写要求、可选 `rayink twist` 微调与观看建议。
 - [**核心原理解析**](docs/how-it-works.md) — 蓝光通道可控位、DC 锁、维特比网格、切向相位分集与散斑抑制、面积混色。
 - [**反射式光栅校色指南**](docs/color-calibration.md) — 线性面积混色模型、视角/光源容差表与 RAW 拍摄拟合流程。
 - [**蓝光物理格式参考**](docs/bd-format.md) — 公开专利出处、逐字摘录与程序化不变量校验。
@@ -130,7 +151,7 @@ RayInk 的编码链路与默认参数已通过全盘仿真及多次实盘刻录�
 
 1. **仅支持单层盘（已测 HTL BD-R 与 BD-RE）**：当前仅支持单层（25 GB）蓝光光盘；实盘测试覆盖 **HTL BD-R** 与 **BD-RE**，**尚未测试 LTH BD-R**。
 2. **严格要求裸写与 `LBA 0 ↔ PSN` 一致**：扰码种子与 BIS 地址依赖 PSN，若刻录软件套了文件系统或备用区布局不符，所有光栅会直接退化为随机噪声。
-3. **二维图案对螺旋线几何极度敏感**：`r₀ / 道间距` 与 `通道位长 / 道间距` 需准到 `~10⁻⁷`（`r₀` 偏 1 µm 会令外圈扭转 1.8 圈）。本项目本身不提供独立的完整几何标定流程，大部分盘片几何参数直接来自 **DiscImageStudio** 的标定预设（`--inner-outer`），再按需用 `rayink twist` 做微调；整圈环带测试卡不受此影响。
+3. **二维图案对螺旋线几何极度敏感**：`r₀ / 道间距` 与 `通道位长 / 道间距` 需准到 `~10⁻⁷`（`r₀` 偏 1 µm 会令外圈扭转 1.8 圈）。本项目本身不提供独立的完整几何标定流程，生成二维图案前**必须**先使用 **[DiscImageStudio](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio)** 完成盘片几何校准并通过 `--inner-outer` 传入参数（`rayink twist` 仅用于小幅残余扭转微调）；整圈环带测试卡不受此影响。
 4. **视角依赖与方位角漂移**：切向光栅满足 `λ = K · Λ · cos(d)`。固定视角下仅在入射面两侧的两个相对扇区呈现设计色，偏离扇区中线后色相会向蓝端平滑漂移；需旋转光盘观看全图。
 5. **整数簇周长半径处的细暗弧**：在 `r ≈ 34.22、45.63、57.04 mm`（周长恰为 3、4、5 个簇长）处，不可控的 LDC 校验帧会排成约 0.06 mm 宽的极细暗弧，这是蓝光 ECC 物理结构的固有现象，正常观察距离下几乎不可见。
 
@@ -154,7 +175,7 @@ ruff check rayink tests tools
 - 感谢 [@zzh1996](https://github.com/zzh1996) 慷慨提供 AI 推理模型资源支持，协助完成了本项目的部分研发与验证工作。
 - 感谢公开蓝光物理格式专利文献（US 6,496,541、US 7,065,030、US 7,321,320、US 7,542,393、US 7,555,698、US 7,607,074、US 7,836,375、US 2010/0214898）及 BDA 白皮书。
 - 感谢 [redumper](https://github.com/superg/redumper) 在真盘扇区上对蓝光扰码与 EDC 的开源验证。
-- 感谢 **DiscImageStudio**——本项目正是受其启发而发起，且绝大部分实盘几何参数与标定预设均直接源自 DiscImageStudio 的标定流程与 BD-RE 裸写支持。
+- 感谢 **[DiscImageStudio](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio)**——本项目正是受其启发而发起，且绝大部分实盘几何参数与标定预设均直接源自 DiscImageStudio 的标定流程与 BD-RE 裸写支持。
 - 感谢参与实盘刻录与光学测试的合作者。
 
 ## 开源协议

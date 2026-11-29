@@ -42,7 +42,7 @@ RayInk synthesizes a standard Blu-ray user-data image (64 KiB per cluster, start
 - **Fast Rust Solver + Optional CUDA Acceleration**:
   - Full 25 GB disc generation (381,856 clusters): **~45–53 min** lossless on 16 CPU threads (~350 MB RAM, or **~2.7×** steady-state with `--bis-suffix`), and **~3.1×–4.7× faster** steady-state with optional CUDA generation (`--gpu`, optionally adding `--gpu-bis-suffix`).
   - Independent full-disc burn verifier (reads only the final user-data image): **~18.1 min** on CPU, or **~4.2 min (4.3×)** with optional CUDA acceleration.
-- **Diagnostic & Tuning Helpers**: Built-in ring test cards (`rayink card`), twist fine-tuning (`rayink twist`) on top of DiscImageStudio geometry presets, and RAW color-calibration charts (`rayink calchart` + `tools/fit_profile.py`).
+- **Diagnostic & Tuning Helpers**: Built-in ring test cards (`rayink card`), optional residual twist fine-tuning (`rayink twist`) on top of [DiscImageStudio](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio) geometry calibration, and RAW color-calibration charts (`rayink calchart` + `tools/fit_profile.py`).
 
 ---
 
@@ -52,7 +52,8 @@ RayInk synthesizes a standard Blu-ray user-data image (64 KiB per cluster, start
 
 - **Rust** toolchain (`cargo`, stable)
 - **Python 3.10+** (`numpy`, `pillow`)
-- *(Optional)* NVIDIA CUDA Toolkit (`nvcc`) for GPU-accelerated verification
+- **[DiscImageStudio](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio)** — **required** for calibrating the spiral geometry of your target disc batch (and optionally for raw BD-RE writing)
+- *(Optional)* NVIDIA CUDA Toolkit (`nvcc`) for GPU-accelerated generation and verification
 
 ### 1. Build & Install
 
@@ -72,25 +73,45 @@ Or on Linux/macOS with `make`:
 make venv build
 ```
 
-### 2. Preview & Generate a Disc Image
+### 2. Calibrate Disc Geometry with DiscImageStudio (Required for 2D Artwork)
+
+RayInk does **not** include a standalone full spiral calibrator. Do not burn 2D artwork using RayInk's nominal defaults or another disc batch's example parameters—2D images require `~10⁻⁷` spiral accuracy (a `1 µm` error in `r₀` twists the outer rim by ~1.8 turns).
+
+1. Use **[DiscImageStudio](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio)** to calibrate your target disc batch (or select and verify a matching preset for your exact disc stamper).
+2. Read the calibrated geometry parameters from DiscImageStudio:
+   - `innerRadiusMm`, `outerRadiusMm`, `totalSectors`
+   - *(Optional)* cubic track-pitch coefficients: `pitchLinear`, `pitchQuadratic`, `pitchCubic`
+3. Format them for RayInk's `--inner-outer` flag as `<IN>,<OUT>,<SECTORS>` (or `<IN>,<OUT>,<SECTORS>,<C1>,<C2>,<C3>`).
+
+See [`docs/burning-guide.md`](docs/burning-guide.md) for the full geometry calibration and media-layout guide.
+
+### 3. Preview & Generate a Disc Image
+
+Pass your calibrated `--inner-outer` geometry from Step 2 along with `--media` (`bd-r` or `bd-re`) to every preview and generation command:
 
 ```bash
-# Inspect / calibrate the default palette
+# (Optional) Inspect / calibrate the default diffraction palette
 rayink palette
 
 # Fast pre-generation preview: framing, predicted colors, gamut clipping, viewing-angle dispersion & dark arcs
-rayink preview --image pic.png --out out/preview.png --media bd-re \
-    --inner-outer 24.6025323062103,58.246001370414724,12219392
+rayink preview --image pic.png --out out/preview.png \
+    --media bd-re \
+    --inner-outer <IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>]
 
 # Generate a full-disc BD-R image (unformatted, no spare area, LBA 0 = PSN 0x100000)
-rayink generate --image pic.png --out out/art.img
+rayink generate --image pic.png --out out/art.img \
+    --media bd-r \
+    --inner-outer <IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>]
 
-# Generate a BD-RE image (default spare area, LBA 0 = PSN 0x120000) with a calibrated DiscImageStudio preset
-rayink generate --image pic.png --out out/art.img --media bd-re \
-    --inner-outer 24.6025323062103,58.246001370414724,12219392
+# Generate a BD-RE image (default spare area, LBA 0 = PSN 0x120000)
+rayink generate --image pic.png --out out/art.img \
+    --media bd-re \
+    --inner-outer <IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>]
 ```
 
-### 3. Verify & Burn Raw
+Replace `<IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>]` with the values calibrated in Step 2 (for example, `24.6025323062103,58.246001370414724,12219392` for a specific calibrated disc batch).
+
+### 4. Verify & Burn Raw
 
 ```bash
 # Independently simulate the burn and render out/art.img.preview.png
@@ -120,7 +141,7 @@ Burn `out/art.img` **raw starting at LBA 0** (no filesystem) with the exact `LBA
 
 ## Documentation
 
-- [**Burning & Geometry Calibration Guide**](docs/burning-guide.md) — Raw BD-R / BD-RE burning, DiscImageStudio presets, `rayink twist`, and viewing tips.
+- [**Burning & Geometry Calibration Guide**](docs/burning-guide.md) — [DiscImageStudio](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio) geometry calibration, `--inner-outer` generation, raw BD-R / BD-RE burning, optional `rayink twist` fine-tuning, and viewing tips.
 - [**How RayInk Works**](docs/how-it-works.md) — Blu-ray channel controllability, DC lock, Viterbi trellis, tangential phase diversity, and color synthesis.
 - [**Color Calibration**](docs/color-calibration.md) — Linear area-mixing model, angle/illuminant tolerances, and RAW photography workflow.
 - [**Blu-ray Physical Format Reference**](docs/bd-format.md) — Public patent sources, verbatim excerpts, and programmatic invariant checks.
@@ -134,7 +155,7 @@ RayInk's channel model and defaults have been validated across full-disc simulat
 
 1. **Single-layer discs only (HTL BD-R & BD-RE tested)**: Currently supports only single-layer (25 GB) Blu-ray discs. Physical burns have been tested on **HTL BD-R** and **BD-RE**; **LTH BD-R** has not been tested.
 2. **Exact `LBA 0 ↔ PSN` required**: Because scrambling and BIS addresses depend on PSN, writing the image with a filesystem header or mismatched spare-area layout scrambles all gratings into noise.
-3. **High sensitivity to spiral geometry**: For 2D artwork, `r₀ / track_pitch` and `cb / track_pitch` must be accurate to `~10⁻⁷` (a 1 µm `r₀` error twists the outer rim by 1.8 turns). RayInk relies primarily on **DiscImageStudio** for initial spiral calibration (`--inner-outer`), with `rayink twist` for fine adjustment. Concentric ring test cards are unaffected.
+3. **High sensitivity to spiral geometry**: For 2D artwork, `r₀ / track_pitch` and `cb / track_pitch` must be accurate to `~10⁻⁷` (a 1 µm `r₀` error twists the outer rim by 1.8 turns). RayInk does not include a standalone full spiral calibrator: initial spiral calibration **must** be performed with **[DiscImageStudio](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio)** and passed via `--inner-outer` (with `rayink twist` only for small residual fine-tuning). Concentric ring test cards are unaffected.
 4. **Viewing angle & azimuthal hue shift**: Tangential gratings satisfy `λ = K · Λ · cos(d)`. Design colors appear in two opposite bright sectors around the plane of incidence and shift smoothly toward blue away from those sectors; rotate the disc to view the full picture.
 5. **Faint dark arcs at integer-cluster radii**: At `r ≈ 34.22, 45.63, 57.04 mm` (circumference = 3, 4, 5 cluster lengths), uncontrollable LDC parity frames align into narrow (~0.06 mm) dark arcs. This is inherent to the Blu-ray ECC layout.
 
@@ -158,7 +179,7 @@ ruff check rayink tests tools
 - [@zzh1996](https://github.com/zzh1996) for generously supporting the project with AI reasoning model resources and helping run key research and development tasks.
 - Public Blu-ray format documentation from US patents (US 6,496,541; US 7,065,030; US 7,321,320; US 7,542,393; US 7,555,698; US 7,607,074; US 7,836,375; US 2010/0214898) and the BDA White Paper.
 - [redumper](https://github.com/superg/redumper) for real-disc verification of Blu-ray scrambling and EDC.
-- **DiscImageStudio**, which inspired this project in the first place, and provided the spiral geometry calibration presets and raw BD-RE writing workflow that most of our physical disc parameters rely on.
+- **[DiscImageStudio](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio)**, which inspired this project in the first place, and provided the spiral geometry calibration presets and raw BD-RE writing workflow that most of our physical disc parameters rely on.
 - Collaborators who performed physical BD-RE test burns and optical inspection.
 
 ## License

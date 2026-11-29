@@ -39,9 +39,11 @@ Key takeaways:
 
 ### Step 1: Generate and burn the calibration chart
 
+Pass your [DiscImageStudio](https://github.com/JiaFeiMiao-K-Cat/DiscImageStudio) calibrated geometry (see [`burning-guide.md`](burning-guide.md)):
+
 ```bash
 rayink calchart --media bd-re --out out/cal.img \
-    --inner-outer <IN,OUT,SECTORS>
+    --inner-outer <IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>]
 ```
 
 The chart spans 47 concentric bands (18.08 GiB on BD-RE):

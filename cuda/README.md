@@ -64,11 +64,14 @@ nvcc -O3 -arch=sm_86 --shared -Xcompiler -fPIC cuda/gpugen.cu -o out/librayink_g
 After building the Rust workspace (`cargo build --release --manifest-path core/Cargo.toml`):
 
 ```bash
+# Pass your DiscImageStudio calibrated geometry (see docs/burning-guide.md)
 # Generate with CUDA acceleration (default exact Pull-DP)
-rayink generate --image pic.png --out out/art.img --gpu
+rayink generate --image pic.png --out out/art.img \
+    --media <bd-r|bd-re> --inner-outer <IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>] --gpu
 
 # Opt-in BIS suffix-memo optimization (~490 c/s steady-state, 4.7x vs CPU)
-rayink generate --image pic.png --out out/art.img --gpu --gpu-bis-suffix
+rayink generate --image pic.png --out out/art.img \
+    --media <bd-r|bd-re> --inner-outer <IN>,<OUT>,<SECTORS>[,<C1>,<C2>,<C3>] --gpu --gpu-bis-suffix
 
 # Verify with CUDA acceleration
 rayink verify --job out/art.img.job.json --gpu
