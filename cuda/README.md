@@ -2,8 +2,8 @@
 
 RayInk supports optional NVIDIA CUDA acceleration for both **disc image generation** (`gpugen`) and **full-disc verification** (`vgpu`). On an RTX 3060 Ti vs. a 16-thread Zen 3 CPU:
 
-- **Generation (`rayink generate --gpu`)**: ~326 clusters/s steady-state (**~3.1×** speedup) with exact in-block trellis (`0/16` drive-variant bit differences).
-- **Generation with opt-in BIS suffix memo (`rayink generate --gpu --gpu-bis-suffix`)**: **358.5 clusters/s** pipeline / **~490 clusters/s** steady-state (**4.7×** vs. CPU, 18.3 min extrapolated for 25 GB), with `0/16` variant bit differences and `amp_coherent` within `≤ 0.10%` of default GPU.
+- **Generation (`rayink generate --gpu`)**: ~366 clusters/s steady-state (**~3.5×** speedup vs. CPU baseline) with exact in-block trellis (`0/16` drive-variant bit differences) and amplitude matching/exceeding baseline CPU.
+- **Generation with opt-in BIS suffix memo (`rayink generate --gpu --gpu-bis-suffix`)**: **331.5 clusters/s** pipeline / **~517 clusters/s** steady-state (**~5.0×** vs. CPU baseline), with `0/16` variant bit differences and `amp_coherent` within `≤ 0.10%` of default GPU.
 - **Verification (`rayink verify --gpu`)**: 1,474 clusters/s (4.3× speedup: 4.2 min vs. 18.1 min).
 
 ---
@@ -18,7 +18,7 @@ Each cluster is designed independently from `LockSpec::canon()` across a 3-stage
   - `direct_bis_kernel`: Shared-memory 234-state Pull-DP with 9-group source-state collapse, parallel traceback, and `b_clean - beam` filtered inline robustness repair for non-zero BIS & boundary blocks (`beam_in = 0.0`).
   - `precompute_suffix_kernel` *(opt-in via `--bis-suffix` / `--gpu-bis-suffix`)*: Precomputes SoA split-layer (`L_split ∈ {9, 7, 6}`) top-8 suffix keys & RDS payloads across `(dbin, bis_pos, phi, mid_st)`, shortening BIS Pull-DP to a 6–9 layer prefix + table lookup (1.65× faster direct kernel, falling back to exact 23-layer DP whenever needed).
   - `traceback_pack_kernel`: Walks the per-cluster arena backwards and packs `431 × 152` LDC bytes.
-- **Fast Serial `Finisher`**: Overlaps parallel baseline ECC (`solve_user` + `ecc_cluster`) on CPU threads with a cached 20-byte bridge, GF(2) delta ECC (`apply_bridge_delta` updating only the 5 touched sectors), and an allocation-free codeword-step tail modulator.
+- **Fast Serial `Finisher`**: Overlaps parallel baseline ECC (`solve_user` + `ecc_cluster`) on CPU threads with a 16-bin phase-aware cached 20-byte bridge (`solve_bridge_blocks`), GF(2) delta ECC (`apply_bridge_delta` updating only the 5 touched sectors), and an allocation-free codeword-step tail modulator.
 
 Exported C ABI symbols: `ri_gpugen_init`, `ri_gpugen_upload_memo`, `ri_gpugen_build_suffix_table`, `ri_gpugen_design_batch`.
 

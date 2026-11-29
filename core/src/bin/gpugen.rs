@@ -11,11 +11,10 @@
 use rayink_core::block::BState;
 use rayink_core::consts::*;
 use rayink_core::ecc;
-use rayink_core::gen::{self, GenStats, Job, BRIDGE_BLOCKS, LAST_DESIGN};
-use rayink_core::plan::{self, FrameJob};
+use rayink_core::gen::{self, BridgeCache, GenStats, Job, BRIDGE_BLOCKS, LAST_DESIGN};
+use rayink_core::plan::{self, BlockTarget, FrameJob};
 use rayink_core::pp17::{self, ChanState, LinkSummary, ModOut, Seg};
 use rayon::prelude::*;
-use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::OpenOptions;
 use std::io::{Seek, SeekFrom, Write};
@@ -137,6 +136,7 @@ struct GpuBatchOut {
     first: u64,
     bn: usize,
     ldc_all: Vec<u8>,       // [bn][431 * 152]
+    job0_all: Vec<FrameJob>,// [bn]
     st429_all: Vec<u32>,    // [bn]
     dc430_all: Vec<u32>,    // [bn]
     nonrobust_all: Vec<u32>,// [bn]
@@ -147,6 +147,7 @@ struct EccBatch {
     first: u64,
     bn: usize,
     ldc_all: Vec<u8>,       // [bn][431 * 152]
+    job0_all: Vec<FrameJob>,// [bn]
     user_base_all: Vec<u8>, // [bn][65536]
     rows_tail_all: Vec<u8>, // [bn][66 * 155] (frames 430..495)
     st429_all: Vec<u32>,
@@ -368,7 +369,7 @@ fn main() {
 
                 let tp0 = Instant::now();
                 let b_len = ecc::DESIGN_FRAMES * DC_PER_FRAME;
-                let per_c: Vec<(Vec<u8>, Vec<f32>, Vec<f32>, Vec<i32>, Vec<u16>)> = (0..bn)
+                let per_c: Vec<(Vec<u8>, Vec<f32>, Vec<f32>, Vec<i32>, Vec<u16>, FrameJob)> = (0..bn)
                     .into_par_iter()
                     .map(|ci| {
                         let idx = first + ci as u64;
@@ -378,12 +379,14 @@ fn main() {
                         let mut dp_flat = Vec::with_capacity(b_len);
                         let mut dbin_flat = Vec::with_capacity(b_len);
                         let mut phi_flat = Vec::with_capacity(b_len);
+                        let mut job0 = None;
                         let step = j1.color_step();
                         for f in 0..ecc::DESIGN_FRAMES {
                             bis_flat.extend_from_slice(&bis[f]);
                             if step >= DC_PER_FRAME {
                                 let (_pat, p0, dp, boff) = j1.frame_target(m1.as_ref().as_ref(), idx, f);
-                                let (dbin, _) = plan::phase_bin(dp);
+                                let (dbin, dq) = plan::phase_bin(dp);
+                                let mut blocks0 = [BlockTarget { phase_b: 0.0, dphase: 0.0, dbin: 0, dq: 0.0 }; DC_PER_FRAME];
                                 for j in 0..DC_PER_FRAME {
                                     let pb = p0 + dp * (j * BLOCK_CBS) as f64 + boff[j] as f64;
                                     let phi = ((pb.rem_euclid(1.0) * nphi).round() as u32 % phi_bins) as u16;
@@ -391,27 +394,41 @@ fn main() {
                                     dp_flat.push(dp as f32);
                                     dbin_flat.push(dbin);
                                     phi_flat.push(phi);
+                                    if f == 0 {
+                                        blocks0[j] = BlockTarget { phase_b: pb, dphase: dp, dbin, dq };
+                                    }
+                                }
+                                if f == 0 {
+                                    job0 = Some(FrameJob { frame_no: 0, bis: bis[0], blocks: blocks0 });
                                 }
                             } else {
                                 let (_pats, phbs, dphs) = j1.frame_block_targets(m1.as_ref().as_ref(), idx, f);
                                 let mut last_dp = f64::NAN;
-                                let mut last_dbin = 0i32;
+                                let mut last_bin = (0i32, 0.0f64);
+                                let mut blocks0 = [BlockTarget { phase_b: 0.0, dphase: 0.0, dbin: 0, dq: 0.0 }; DC_PER_FRAME];
                                 for j in 0..DC_PER_FRAME {
                                     let dp = dphs[j];
                                     if dp != last_dp {
-                                        last_dbin = plan::phase_bin(dp).0;
+                                        last_bin = plan::phase_bin(dp);
                                         last_dp = dp;
                                     }
                                     let pb = phbs[j];
                                     let phi = ((pb.rem_euclid(1.0) * nphi).round() as u32 % phi_bins) as u16;
                                     phb_flat.push(pb as f32);
                                     dp_flat.push(dp as f32);
-                                    dbin_flat.push(last_dbin);
+                                    dbin_flat.push(last_bin.0);
                                     phi_flat.push(phi);
+                                    if f == 0 {
+                                        blocks0[j] =
+                                            BlockTarget { phase_b: pb, dphase: dp, dbin: last_bin.0, dq: last_bin.1 };
+                                    }
+                                }
+                                if f == 0 {
+                                    job0 = Some(FrameJob { frame_no: 0, bis: bis[0], blocks: blocks0 });
                                 }
                             }
                         }
-                        (bis_flat, phb_flat, dp_flat, dbin_flat, phi_flat)
+                        (bis_flat, phb_flat, dp_flat, dbin_flat, phi_flat, job0.unwrap())
                     })
                     .collect();
 
@@ -420,12 +437,14 @@ fn main() {
                 let mut dp_all = Vec::with_capacity(bn * b_len);
                 let mut dbin_all = Vec::with_capacity(bn * b_len);
                 let mut phi_all = Vec::with_capacity(bn * b_len);
+                let mut job0_all = Vec::with_capacity(bn);
                 for x in per_c {
                     bis_all.extend_from_slice(&x.0);
                     phb_all.extend_from_slice(&x.1);
                     dp_all.extend_from_slice(&x.2);
                     dbin_all.extend_from_slice(&x.3);
                     phi_all.extend_from_slice(&x.4);
+                    job0_all.push(x.5);
                 }
                 prep_s += tp0.elapsed().as_secs_f64();
 
@@ -463,7 +482,7 @@ fn main() {
                 memo_misses += tm[4] as u64;
 
                 tx_gpu
-                    .send(GpuBatchOut { first, bn, ldc_all, st429_all, dc430_all, nonrobust_all, score_all })
+                    .send(GpuBatchOut { first, bn, ldc_all, job0_all, st429_all, dc430_all, nonrobust_all, score_all })
                     .unwrap();
                 done += bn as u64;
             }
@@ -505,6 +524,7 @@ fn main() {
                         first: gb.first,
                         bn,
                         ldc_all: gb.ldc_all,
+                        job0_all: gb.job0_all,
                         user_base_all,
                         rows_tail_all,
                         st429_all: gb.st429_all,
@@ -533,8 +553,7 @@ fn main() {
         planner.wide = Some(wide);
 
         let canon = job.lock.canon();
-        let neutral_job0 = FrameJob::uniform(0, [0, 0, 0], 0.0, 1.0 / 12.0, [0.0; DC_PER_FRAME]);
-        let mut bridge_cache: HashMap<(u8, i8, i16), Option<([u8; 20], f32, u32, bool)>> = HashMap::new();
+        let mut bridge_cache: BridgeCache = BridgeCache::new();
         let mut state = pp17::initial_state();
         let mut stats = GenStats::default();
 
@@ -565,43 +584,23 @@ fn main() {
                     sbuf.extend_from_slice(&v.to_le_bytes());
                 }
 
-                // 1) Cached Bridge
+                // 1) 16-bin phase-aware Cached Bridge
                 let tb0 = Instant::now();
-                let key = (state.prev, state.level, state.rds as i16);
-                let bridged_entry = if let Some(cached) = bridge_cache.get(&key) {
+                let start = BState {
+                    prev: state.prev,
+                    level: state.level,
+                    a: 0,
+                    fl: 0,
+                    rds: state.rds as i16,
+                    m2: rayink_core::block::NO_M2,
+                };
+                let (bridged_entry, hit) =
+                    gen::solve_bridge_blocks(&mut planner, canon, &eb.job0_all[ci], start, Some(&mut bridge_cache));
+                if hit {
                     bridge_hits += 1;
-                    *cached
                 } else {
                     bridge_misses += 1;
-                    let start = BState {
-                        prev: state.prev,
-                        level: state.level,
-                        a: 0,
-                        fl: 0,
-                        rds: state.rds as i16,
-                        m2: rayink_core::block::NO_M2,
-                    };
-                    let mut found = None;
-                    for (k, &free_sign) in [false, true].iter().enumerate() {
-                        if let Some(b) = planner.plan_range(
-                            &[neutral_job0],
-                            start,
-                            Some(canon),
-                            usize::MAX,
-                            free_sign,
-                            0,
-                            BRIDGE_BLOCKS,
-                        ) {
-                            let row0 = pp17::frame_row(&b.frames[0]);
-                            let mut b20 = [0u8; 20];
-                            b20.copy_from_slice(&row0[..20]);
-                            found = Some((b20, b.score, b.nonrobust, k > 0));
-                            break;
-                        }
-                    }
-                    bridge_cache.insert(key, found);
-                    found
-                };
+                }
                 bridge_s += tb0.elapsed().as_secs_f64();
 
                 // 2) Delta User + Delta ECC

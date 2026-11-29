@@ -493,12 +493,73 @@ pub fn prepare_cluster(job: &Job, map: Option<&MixMap>, idx: u64) -> PreparedClu
     PreparedCluster { design, ldc_base, user_base, rows_tail }
 }
 
+pub type BridgeCache = HashMap<(u8, i8, i16, i32, u8), Option<([u8; 20], f32, u32, bool)>>;
+
+/// Return `(dbin0, phi16, dq0)` when blocks `0..BRIDGE_BLOCKS` of `job0` share one
+/// period bin and continuous linear phase, or `None` for non-uniform bridge blocks.
+#[inline]
+pub fn bridge_cache_key(job0: &FrameJob) -> Option<(i32, u8, f64)> {
+    let b0 = job0.blocks[0];
+    for j in 1..BRIDGE_BLOCKS {
+        let bj = job0.blocks[j];
+        if bj.dbin != b0.dbin {
+            return None;
+        }
+        let exp = b0.phase_b + b0.dphase * (j * BLOCK_CBS) as f64;
+        if (bj.phase_b - exp).abs() >= 1e-4 {
+            return None;
+        }
+    }
+    let phi16 = ((b0.phase_b.rem_euclid(1.0) * 16.0).round() as u32 % 16) as u8;
+    Some((b0.dbin, phi16, b0.dq))
+}
+
+fn solve_bridge_uncached(
+    planner: &mut Planner,
+    canon: BState,
+    job0: &FrameJob,
+    start: BState,
+) -> Option<([u8; 20], f32, u32, bool)> {
+    for (k, &free_sign) in [false, true].iter().enumerate() {
+        if let Some(b) = planner.plan_range(&[*job0], start, Some(canon), usize::MAX, free_sign, 0, BRIDGE_BLOCKS) {
+            let row0 = pp17::frame_row(&b.frames[0]);
+            let mut b20 = [0u8; 20];
+            b20.copy_from_slice(&row0[..20]);
+            return Some((b20, b.score, b.nonrobust, k > 0));
+        }
+    }
+    None
+}
+
+/// Solve the frame-0 bridge blocks (`0..BRIDGE_BLOCKS`), optionally using a 16-bin
+/// phase-aware `BridgeCache`. Returns `(entry, cache_hit)`.
+pub fn solve_bridge_blocks(
+    planner: &mut Planner,
+    canon: BState,
+    job0: &FrameJob,
+    start: BState,
+    cache: Option<&mut BridgeCache>,
+) -> (Option<([u8; 20], f32, u32, bool)>, bool) {
+    if let Some(cache) = cache {
+        if let Some((dbin0, phi16, dq0)) = bridge_cache_key(job0) {
+            let key = (start.prev, start.level, start.rds, dbin0, phi16);
+            if let Some(&cached) = cache.get(&key) {
+                return (cached, true);
+            }
+            let cached_job = FrameJob::uniform(0, [0, 0, 0], phi16 as f64 / 16.0, dq0, [0.0; DC_PER_FRAME]);
+            let res = solve_bridge_uncached(planner, canon, &cached_job, start);
+            cache.insert(key, res);
+            return (res, false);
+        }
+    }
+    (solve_bridge_uncached(planner, canon, job0, start), false)
+}
+
 pub struct Finisher {
     planner: Planner,
     strat: Strategy,
     link: LinkSummary,
-    neutral_job0: FrameJob,
-    bridge_cache: HashMap<(u8, i8, i16), Option<([u8; 20], f32, u32, bool)>>,
+    bridge_cache: BridgeCache,
     pub state: ChanState,
     pub stats: GenStats,
 }
@@ -517,7 +578,6 @@ impl Finisher {
             planner,
             strat: job.strategy.strategy(),
             link: LinkSummary::new(pp17::linking()),
-            neutral_job0: FrameJob::uniform(0, [0, 0, 0], 0.0, 1.0 / 12.0, [0.0; DC_PER_FRAME]),
             bridge_cache: HashMap::new(),
             state: pp17::initial_state(),
             stats: GenStats::default(),
@@ -633,41 +693,18 @@ impl Finisher {
         let psn = job.psn(d.idx);
         let canon = job.lock.canon();
 
-        let bridged_entry = {
+        let (bridged_entry, _) = {
             let _tb = prof::timer(&prof::T_BRIDGE);
-            let key = (self.state.prev, self.state.level, self.state.rds as i16);
-            if let Some(&cached) = self.bridge_cache.get(&key) {
-                cached
-            } else {
-                let start = BState {
-                    prev: self.state.prev,
-                    level: self.state.level,
-                    a: 0,
-                    fl: 0,
-                    rds: self.state.rds as i16,
-                    m2: NO_M2,
-                };
-                let mut found = None;
-                for (k, &free_sign) in [false, true].iter().enumerate() {
-                    if let Some(b) = self.planner.plan_range(
-                        &[self.neutral_job0],
-                        start,
-                        Some(canon),
-                        usize::MAX,
-                        free_sign,
-                        0,
-                        BRIDGE_BLOCKS,
-                    ) {
-                        let row0 = pp17::frame_row(&b.frames[0]);
-                        let mut b20 = [0u8; 20];
-                        b20.copy_from_slice(&row0[..20]);
-                        found = Some((b20, b.score, b.nonrobust, k > 0));
-                        break;
-                    }
-                }
-                self.bridge_cache.insert(key, found);
-                found
-            }
+            let start = BState {
+                prev: self.state.prev,
+                level: self.state.level,
+                a: 0,
+                fl: 0,
+                rds: self.state.rds as i16,
+                m2: NO_M2,
+            };
+            let cache = if job.lock.bis_suffix { Some(&mut self.bridge_cache) } else { None };
+            solve_bridge_blocks(&mut self.planner, canon, &d.job0, start, cache)
         };
 
         let mut user = pc.user_base.clone();
