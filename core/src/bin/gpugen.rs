@@ -679,8 +679,15 @@ fn main() {
                 let mut st_tail =
                     ChanState { level: st429.level, rds: st429.rds as i32, prev: st429.prev, term: false };
                 let mut st_ref_check = st_tail;
-                let dc0_mask = pp17::modulate_tail_fast(&rows_tail, LAST_DESIGN, &mut st_tail, &strat, &link);
-                let tail_bad = dc0_mask != eb.dc430_all[ci];
+                // Non-continuous linking: every RUB starts from the canonical state, so the tail
+                // walk's exit state is discarded on the next iteration and the tail channel bits
+                // are never written. The whole 65-frame modulation is pure overhead there.
+                let dc0_mask = if job.continuous() {
+                    pp17::modulate_tail_fast(&rows_tail, LAST_DESIGN, &mut st_tail, &strat, &link)
+                } else {
+                    eb.dc430_all[ci]
+                };
+                let tail_bad = job.continuous() && dc0_mask != eb.dc430_all[ci];
 
                 if verify_delta && verified_count < 16 {
                     let mut segs: Vec<Seg> = (LAST_DESIGN..FRAMES)
